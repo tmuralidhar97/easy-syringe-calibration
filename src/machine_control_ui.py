@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import sqlite3
+
+import streamlit as st
+
+from src.machine_control import HomingApproval, homing_interlock, homing_worker
+from src.moonraker import (
+    HOMING_COMMANDS,
+    Connection,
+    MachineStatus,
+    Moonraker,
+    MoonrakerError,
+    verify_homing_start,
+)
+
+UI_ERRORS = (ValueError, MoonrakerError, OSError, sqlite3.Error)
+HOME_LABELS = {"XYZ": "Home all", "X": "Home X", "Y": "Home Y", "Z": "Home Z"}
+
+
+def _refresh(
+    connection: Connection, api_key: str
+) -> tuple[bool, str, MachineStatus | None, str | None]:
+    connected = False
+    state = "Unavailable"
+    try:
+        with Moonraker(connection, api_key) as client:
+            info = client.connectivity()
+            connected = True
+            state = info.get("klippy_state", "unknown")
+            if info.get("klippy_connected") is False or state != "ready":
+                return connected, state, None, info.get("klippy_state_message")
+            status = client.machine_status()
+            return connected, status.state, status, None
+    except UI_ERRORS as error:
+        return connected, state, None, str(error)
+
+
+def _axis_status(status: MachineStatus | None, *, homing: bool) -> None:
+    with st.grid(3, min_column_width=130):
+        for index, axis in enumerate("XYZ"):
+            homed = status is not None and axis.lower() in status.homed_axes
+            value = (
+                f"{status.xyz[index]:.2f} mm"
+                if homed and status.idle and status.state == "ready" and not homing
+                else "—"
+            )
+            st.metric(axis, value, help="Klipper coordinate for a homed axis at rest.")
+            st.caption("Homed" if homed else ("Unhomed" if status else "Unknown"))
+
+
+def render_machine_control(
+    connection: Connection,
+    api_key: str,
+    station_version: int | None,
+    partial_clearance_z: float | None,
+) -> None:
+    st.subheader("Machine", anchor=False)
+    status_line = st.empty()
+    settings = st.container(horizontal=True, gap="small")
+    confirmation = st.container()
+    controls = st.container(horizontal=True, gap="small")
+    if settings.button(
+        "Refresh status", key="station_check", disabled=not connection.url
+    ):
+        st.session_state["machine_report"] = (connection, _refresh(connection, api_key))
+        st.session_state["machine_arm_nonce"] = (
+            st.session_state.get("machine_arm_nonce", 0) + 1
+        )
+    status_menu = settings.popover("Details")
+
+    active = homing_worker.active
+    progress = homing_worker.progress
+    reported = st.session_state.get("machine_report")
+    connected, state, status, error = (
+        reported[1]
+        if reported and reported[0] == connection
+        else (
+            False,
+            "Unknown",
+            None,
+            None,
+        )
+    )
+    if (
+        progress
+        and progress.connection == connection
+        and progress.status is not None
+        and (
+            not reported
+            or reported[0] != connection
+            or (
+                status is not None
+                and progress.status.process_id == status.process_id
+                and progress.status.eventtime > status.eventtime
+            )
+        )
+    ):
+        status = progress.status
+        connected, state = True, status.state
+
+    with status_menu:
+        st.caption(
+            "Moonraker connected"
+            if connected
+            else ("Moonraker unavailable" if error else "Refresh to check Moonraker")
+        )
+        _axis_status(status, homing=active)
+    if error:
+        st.error(error)
+    if status and status.capture_blockers:
+        st.error(
+            "Coordinate capture and motion are blocked by "
+            + "; ".join(status.capture_blockers)
+            + "."
+        )
+    if status and status.homing_profile != "P1 top homing":
+        st.warning(
+            "The active Klipper homing override does not match the reviewed P1 route."
+        )
+
+    calibration_block, attempt = homing_interlock()
+    if calibration_block:
+        st.warning(calibration_block)
+    if attempt and not active:
+        _render_recovery(connection, api_key, attempt)
+    if active:
+        status_line.caption("Homing in progress")
+    elif status:
+        homed = f"{status.homed_axes.upper()} homed" if status.homed_axes else "Unhomed"
+        status_line.caption(f"Klipper {state} · {status.activity} · {homed}")
+    elif connected:
+        status_line.caption(f"Moonraker connected · Klipper {state}")
+    else:
+        status_line.caption("Refresh status before homing.")
+    reasons: dict[str, str | None] = dict.fromkeys(
+        HOME_LABELS, "Refresh status to check the machine."
+    )
+    if status:
+        for axes in HOMING_COMMANDS:
+            try:
+                verify_homing_start(status, axes, partial_clearance_z)
+            except MoonrakerError as error:
+                reasons[axes] = str(error)
+            else:
+                reasons[axes] = None
+    reasons["Z"] = "P1 homes all three axes for G28 Z. Use Home all."
+
+    nonce = st.session_state.get("machine_arm_nonce", 0)
+    armed = False
+    if reasons["XYZ"] is None and not (active or attempt or calibration_block):
+        with confirmation:
+            armed = st.checkbox(
+                "The full homing path is clear and I have exclusive control of P1.",
+                key=f"machine_path_clear_{station_version}_{nonce}",
+                help=(
+                    "Verify clearance from the current toolhead height with the syringe, water container, "
+                    "balance and cables in place. Home all begins with horizontal motion."
+                ),
+            )
+    with controls:
+        for axes, label in HOME_LABELS.items():
+            reason = reasons[axes]
+            enabled = armed and reason is None
+            if st.button(
+                label,
+                key=f"machine_home_{axes.lower()}",
+                disabled=not enabled,
+                help=reason
+                or (None if enabled else "Confirm that the full homing path is clear."),
+                type="primary" if axes == "XYZ" else "secondary",
+            ):
+                assert status is not None
+                st.session_state["machine_arm_nonce"] = nonce + 1
+                try:
+                    approval = HomingApproval.validate_route(
+                        connection,
+                        station_version,
+                        status,
+                        "",
+                        (axes,),
+                        partial_clearance_z,
+                        inspected=armed,
+                    )
+                    homing_worker.start(
+                        axes, approval, status, api_key, path_clear=armed
+                    )
+                except UI_ERRORS as blocked:
+                    st.session_state["machine_start_error"] = str(blocked)
+                st.rerun()
+    if notice := st.session_state.pop("machine_start_error", None):
+        st.error(notice)
+    st.fragment(_render_progress, run_every=0.5 if active else None)(connection, active)
+
+
+def _render_progress(connection: Connection, was_active: bool) -> None:
+    if was_active and not homing_worker.active:
+        st.rerun()
+    progress = homing_worker.progress
+    if not progress or progress.connection != connection:
+        return
+    if progress.error:
+        st.error(f"{progress.phase}. {progress.error}")
+    elif progress.status:
+        st.success(
+            f"{progress.phase}. Klipper reports {progress.status.homed_axes.upper()} homed."
+        )
+    else:
+        st.info(f"{progress.axes} · {progress.phase}.")
+
+
+def _render_recovery(connection: Connection, api_key: str, attempt: dict) -> None:
+    st.error(
+        attempt["error"]
+        or "Homing may have been interrupted. Inspect P1 before issuing more motion."
+    )
+    with st.form("machine_recovery"):
+        operator = st.text_input(
+            "Operator inspecting P1", key="machine_recovery_operator"
+        )
+        checked = st.checkbox(
+            "I inspected P1 and verified motion has stopped and no homing commands remain queued.",
+            key="machine_recovery_checked",
+        )
+        if st.form_submit_button("Record homing recovery"):
+            try:
+                homing_worker.recover(connection, api_key, operator, inspected=checked)
+            except UI_ERRORS as error:
+                st.error(str(error))
+            else:
+                st.session_state.pop("machine_report", None)
+                st.rerun()
