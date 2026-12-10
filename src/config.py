@@ -27,8 +27,6 @@ class SyringeConfig:
 
 @dataclass(frozen=True)
 class CalibrationConfig:
-    simulation: bool = True
-
     # Proposed initial experiment settings.
     water_temperature_c: float = 20.0
     repetitions: int = 5

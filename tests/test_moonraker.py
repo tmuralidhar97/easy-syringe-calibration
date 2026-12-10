@@ -9,7 +9,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from src import automation_storage, machine_control, storage, xyz_route
-from src.automation import LiveMotion
+from src.automation import LiveMotion, Request, Worker
 from src.automation_storage import StationVersion
 from src.automation_ui import _status
 from src.calibration import create_session
@@ -99,10 +99,12 @@ class MockPrinter:
 CONNECTION = Connection("http://mock-p1:7125")
 
 
-@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize(
+    ("timeout", "single_station"), [(False, False), (False, True), (True, False)]
+)
 @pytest.mark.parametrize("from_home", [False, True])
 def test_xyz_route_uses_only_validated_xyz_motion(
-    printer, tmp_path, monkeypatch, timeout, from_home
+    printer, tmp_path, monkeypatch, timeout, single_station, from_home
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     draft = StationDraft(
@@ -182,8 +184,8 @@ def test_xyz_route_uses_only_validated_xyz_motion(
             control.start(saved, start, "", authorized=True)
         else:
 
-            def read_status(connection, api_key):
-                with mock_client(connection, api_key) as client:
+            def read_status(connection):
+                with mock_client(connection, "") as client:
                     return client.status()
 
             monkeypatch.setattr("src.automation_ui.route_worker", control)
@@ -192,10 +194,11 @@ def test_xyz_route_uses_only_validated_xyz_motion(
                 str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
             )
             app.session_state["calibration_tab"] = "Automated"
-            app.session_state["auto_sim"] = False
             app.run()
             assert not app.exception
             assert app.button(key="xyz_start").disabled
+            assert app.button(key="xyz_collect").disabled
+            assert app.button(key="xyz_weigh").disabled
             if from_home:
                 assert app.button(key="xyz_save_home").disabled
                 app.checkbox(key=f"xyz_home_clear_{revision}").set_value(True).run()
@@ -211,8 +214,20 @@ def test_xyz_route_uses_only_validated_xyz_motion(
                 widget.key == "auto_transfer_steps" for widget in app.number_input
             )
             app.checkbox(key=f"xyz_arm_{revision}_0").set_value(True).run()
-            app.button(key="xyz_start").click().run()
+            button = "xyz_collect" if single_station else "xyz_start"
+            app.button(key=button).click().run()
             assert not app.exception
+            if single_station:
+                assert control.thread is not None
+                control.thread.join(5)
+                assert not control.active
+                assert control.progress.state == "At the collection point"
+                assert printer["toolhead"]["position"][:3] == pytest.approx((10, 10, 20))
+                app.run()
+                assert app.button(key="xyz_weigh").disabled
+                app.checkbox(key=f"xyz_arm_{revision}_1").set_value(True).run()
+                app.button(key="xyz_weigh").click().run()
+                assert not app.exception
         assert control.thread is not None
         control.thread.join(5)
         assert not control.active
@@ -223,7 +238,19 @@ def test_xyz_route_uses_only_validated_xyz_motion(
             homing_interlock()[0]
             == "Finish or recover the XYZ route test before homing."
         )
-        control.recover(CONNECTION, "", "Operator", inspected=True)
+        printer["idle_timeout"]["state"] = "Printing"
+        request_count = len(server.requests)
+        monkeypatch.setattr("src.automation_ui.route_worker", control)
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
+        )
+        app.session_state["calibration_tab"] = "Automated"
+        app.run()
+        assert not app.exception
+        app.button(key="xyz_clear_fault").click().run()
+        assert not app.exception
+        assert app.button(key="xyz_start").disabled
+        assert len(server.requests) == request_count
         assert outstanding_xyz_route() is None
         assert automation_storage.current_stations().xyz_firmware_key is None
     else:
@@ -236,13 +263,18 @@ def test_xyz_route_uses_only_validated_xyz_motion(
             if from_home
             else []
         )
-        assert [script.splitlines()[0] for script in server.scripts] == entry + [
+        expected = entry + [
             "G1 Z20.000000000 F180.000000000",
             "G1 Z40.000000000 F180.000000000",
             "G1 X50.000000000 Y10.000000000 F600.000000000",
             "G1 Z22.000000000 F180.000000000",
-            "G1 Z40.000000000 F180.000000000",
         ]
+        if single_station:
+            assert control.progress.state == "At the weighing point"
+            assert printer["toolhead"]["position"][:3] == pytest.approx((50, 10, 22))
+        else:
+            expected.append("G1 Z40.000000000 F180.000000000")
+        assert [script.splitlines()[0] for script in server.scripts] == expected
     assert not storage.list_sessions()
 
 
@@ -289,6 +321,99 @@ def p1(printer):
     return MockPrinter(printer)
 
 
+@pytest.mark.parametrize(
+    ("configured", "before_switch", "after_switch", "expected_error"),
+    [
+        (False, "open", "TRIGGERED", "Configure the syringe limit switch"),
+        (True, None, "TRIGGERED", "did not report the syringe limit switch"),
+        (True, "open", "open", "limit switch is open after homing"),
+        (True, "open", "TRIGGERED", None),
+    ],
+)
+def test_syringe_homing_requires_a_configured_and_triggered_limit_switch(
+    printer, configured, before_switch, after_switch, expected_error
+):
+    if configured:
+        printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
+        printer["configfile"]["config"]["gcode_macro home_syringe"] = {}
+    server = MockPrinter(printer)
+
+    def transport(request):
+        if request.url.path == "/printer/query_endstops/status":
+            switch = after_switch if server.scripts else before_switch
+            result = {} if switch is None else {STEPPER: switch}
+            return httpx.Response(200, json={"result": result})
+        return server(request)
+
+    with Moonraker(CONNECTION, transport=httpx.MockTransport(transport)) as client:
+        before = client.machine_status()
+        if expected_error:
+            with pytest.raises(MoonrakerError, match=expected_error):
+                client.home_syringe(before, 3.0)
+        else:
+            client.home_syringe(before, 3.0)
+    if configured and before_switch is not None:
+        assert server.scripts == ["HOME_SYRINGE REFERENCE=3.000000000\nM400"]
+    else:
+        assert not server.scripts
+
+
+@pytest.mark.parametrize("switch_triggers", [False, True])
+def test_dry_syringe_run_homes_before_stroking(printer, tmp_path, monkeypatch, switch_triggers):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
+    printer["configfile"]["config"]["gcode_macro home_syringe"] = {}
+    printer[STEPPER]["position"] = -2.0
+    server = MockPrinter(printer)
+
+    def transport(request):
+        if request.url.path == "/printer/query_endstops/status":
+            switch = "TRIGGERED" if server.scripts and switch_triggers else "open"
+            return httpx.Response(200, json={"result": {STEPPER: switch}})
+        response = server(request)
+        if request.url.path == "/printer/gcode/script":
+            script = server.scripts[-1]
+            marker = "REFERENCE=" if script.startswith("HOME_SYRINGE") else "MOVE="
+            printer[STEPPER]["position"] = float(script.split(marker)[1].split()[0])
+        return response
+
+    def mock_client(connection, api_key=""):
+        return Moonraker(connection, api_key, transport=httpx.MockTransport(transport))
+
+    monkeypatch.setattr("src.automation.Moonraker", mock_client)
+    with mock_client(CONNECTION) as client:
+        firmware = client.machine_status().firmware_key
+    automation_storage.save_stations(
+        FIXTURE, CONNECTION, None, firmware_key=firmware, validated_by="Operator"
+    )
+    run = Worker().start(
+        Request(
+            create_session(
+                name="Dry homing", mode="real", operator="Operator",
+                leakage_validated=False, repetitions_per_point=1,
+            ),
+            "dry_syringe",
+            (3200,),
+            0,
+            version=automation_storage.current_stations(),
+            authorized=True,
+            fixture_verified=True,
+            expected_start=(10, 10, 40),
+            home_syringe=True,
+        )
+    )
+    run.thread.join(5)
+    assert not run.thread.is_alive()
+    assert server.scripts[0] == "HOME_SYRINGE REFERENCE=0.000000000\nM400"
+    assert run.snapshot()["state"] == ("COMPLETED" if switch_triggers else "FAULT")
+    if switch_triggers:
+        assert len(server.scripts) == 3
+        assert "MOVE=-1.000000000" in server.scripts[1]
+        assert "MOVE=0.000000000" in server.scripts[2]
+    else:
+        assert len(server.scripts) == 1
+
+
 def test_unhomed_status_interprets_cleared_mesh_and_inspects_real_override(p1):
     with Moonraker(CONNECTION, transport=httpx.MockTransport(p1)) as client:
         status = client.status()
@@ -303,6 +428,22 @@ def test_unhomed_status_interprets_cleared_mesh_and_inspects_real_override(p1):
             verify_homing_start(status, "Z")
         p1.status["configfile"]["config"]["homing_override"]["gcode"] += "\nG4 P1000"
         assert client.machine_status().homing_profile is None
+    assert not p1.scripts
+
+
+@pytest.mark.parametrize(
+    ("velocity", "idle"), [(-1.1102230246251565e-16, True), (0.001, False)]
+)
+def test_homing_distinguishes_velocity_rounding_from_motion(p1, velocity, idle):
+    p1.status["motion_report"]["live_velocity"] = velocity
+    with Moonraker(CONNECTION, transport=httpx.MockTransport(p1)) as client:
+        status = client.machine_status()
+    assert status.idle is idle
+    if idle:
+        verify_homing_start(status, "XYZ")
+    else:
+        with pytest.raises(MoonrakerError, match="must be idle"):
+            verify_homing_start(status, "XYZ")
     assert not p1.scripts
 
 
@@ -322,7 +463,11 @@ def test_reports_exact_mesh_and_override_blockers(p1):
     assert not p1.scripts
 
 
-def test_home_xyz_waits_for_m400_idle_and_verified_homed_axes(p1):
+@pytest.mark.parametrize("already_homed", [False, True])
+def test_home_xyz_waits_for_m400_idle_and_verified_homed_axes(p1, already_homed):
+    if already_homed:
+        p1.status["toolhead"]["homed_axes"] = "xyz"
+        p1.status["configfile"]["config"]["homing_override"]["gcode"] += "\nG4 P1000"
     post_move_queries = 0
 
     def transport(request):
@@ -338,6 +483,11 @@ def test_home_xyz_waits_for_m400_idle_and_verified_homed_axes(p1):
 
     with Moonraker(CONNECTION, transport=httpx.MockTransport(transport)) as client:
         before = client.machine_status()
+        if already_homed:
+            assert before.homed_axes == "xyz"
+            assert before.homing_profile is None
+            with pytest.raises(MoonrakerError, match="no reviewed"):
+                client.home_axes("X", before, partial_clearance_z=40)
         after = client.home_axes("XYZ", before)
     assert after.homed_axes == "xyz"
     assert post_move_queries == 2
@@ -437,16 +587,17 @@ def test_homing_worker_lock_timeout_and_explicit_recovery(p1, tmp_path, monkeypa
     assert homing_interlock()[1] is None
 
 
+@pytest.mark.parametrize("first_status", [None, "ready", "busy"])
 def test_home_all_sends_one_g28_after_clear_path_confirmation(
-    p1, tmp_path, monkeypatch
+    p1, tmp_path, monkeypatch, first_status
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     automation_storage.save_stations(StationDraft({"travel_z": 40.0}), CONNECTION, None)
     with Moonraker(CONNECTION, transport=httpx.MockTransport(p1)) as client:
         status = client.machine_status()
-    monkeypatch.setattr(
-        "src.machine_control_ui._refresh", lambda *args: (True, "ready", status, None)
-    )
+    initial_status = replace(status, idle=False) if first_status == "busy" else status
+    refresh = Mock(return_value=(True, "ready", initial_status, None))
+    monkeypatch.setattr("src.machine_control_ui._refresh", refresh)
     worker = HomingWorker()
     monkeypatch.setattr("src.machine_control_ui.homing_worker", worker)
 
@@ -468,15 +619,22 @@ def test_home_all_sends_one_g28_after_clear_path_confirmation(
     )
     app.session_state["calibration_tab"] = "Station setup"
     app.run()
-    app.button(key="station_check").click().run()
+    if first_status is not None:
+        app.button(key="station_check").click().run()
+        assert any("Klipper ready" in caption.value for caption in app.caption)
     assert not app.exception
-    assert any("Klipper ready" in caption.value for caption in app.caption)
-    assert all(
-        next(metric for metric in app.metric if metric.label == axis).value == "—"
-        for axis in "XYZ"
-    )
+    assert any(caption.value == "X — · Y — · Z —" for caption in app.caption)
     assert app.button(key="machine_home_xyz").disabled
-    app.checkbox(key="machine_path_clear_1_1").set_value(True).run()
+    nonce = int(first_status is not None)
+    arm = app.checkbox(key=f"machine_path_clear_1_{nonce}")
+    if first_status == "busy":
+        arm.set_value(True).run()
+        assert app.button(key="machine_home_xyz").disabled
+        assert any("Klipper must be idle" in caption.value for caption in app.caption)
+        assert not p1.scripts
+        app.checkbox(key=f"machine_path_clear_1_{nonce}").set_value(False).run()
+    refresh.return_value = (True, "ready", status, None)
+    app.checkbox(key=f"machine_path_clear_1_{nonce}").set_value(True).run()
     assert not app.exception
     assert not app.button(key="machine_home_xyz").disabled
     assert [
@@ -502,6 +660,9 @@ def test_home_all_sends_one_g28_after_clear_path_confirmation(
     assert p1.scripts == ["G28\nM400"]
     app.run()
     assert app.button(key="machine_home_xyz").disabled
+    assert any(
+        caption.value == "X 10.00 mm · Y 10.00 mm · Z 40.00 mm" for caption in app.caption
+    )
 
 
 def test_station_status_can_read_p1_while_manual_balance_owns_com6(
@@ -511,14 +672,13 @@ def test_station_status_can_read_p1_while_manual_balance_owns_com6(
     server = MockPrinter(printer)
     monkeypatch.setattr(
         "src.automation_ui.Moonraker",
-        lambda connection, key: Moonraker(
-            connection, key, transport=httpx.MockTransport(server)
-        ),
+        lambda connection: Moonraker(connection, transport=httpx.MockTransport(server)),
     )
     with HardwareLease():
-        status = _status(CONNECTION, "")
+        status = _status(CONNECTION)
         status.verify_stationary()
         assert status.homed_axes == "xyz"
+    assert all("X-Api-Key" not in request.headers for request in server.requests)
     assert not server.scripts
 
 

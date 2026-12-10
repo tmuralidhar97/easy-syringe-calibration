@@ -16,6 +16,7 @@ from src.stations import XYZ, Stations, XYZRoute
 from src.syringe import motor_settings_match
 
 STEPPER = "manual_stepper syringe"
+SYRINGE_HOME_MACRO = "HOME_SYRINGE"
 HOMING_COMMANDS = {"XYZ": "G28", "X": "G28 X", "Y": "G28 Y"}
 HOMING_READ_TIMEOUT_S = {"XYZ": 720, "X": 120, "Y": 120}
 
@@ -90,6 +91,7 @@ class MachineStatus:
     activity: str = "Unknown"
     capture_blockers: tuple[str, ...] = ()
     homing_profile: str | None = None
+    syringe_home_configured: bool = False
 
     def verify_capture_frame(self) -> None:
         if self.capture_blockers:
@@ -178,7 +180,8 @@ def _homing_profile(sections: dict, settings: dict) -> str | None:
 def verify_homing_start(
     status: MachineStatus, axes: str, partial_clearance_z: float | None = None
 ) -> None:
-    if axes not in HOMING_COMMANDS or status.homing_profile is None:
+    # Full homing delegates to Klipper's configured G28. Partial homing needs the P1 profile.
+    if axes not in HOMING_COMMANDS or (axes != "XYZ" and status.homing_profile is None):
         raise MoonrakerError("This homing command has no reviewed Klipper route.")
     if status.state != "ready":
         raise MoonrakerError(f"Klipper {status.state}: {status.message}")
@@ -318,7 +321,8 @@ class Moonraker:
                 or status.get("virtual_sdcard", {}).get("is_active") is True
             )
             idle = (
-                motion["live_velocity"] == 0
+                # Klipper interpolation can leave a rounding residual at rest.
+                isclose(motion["live_velocity"], 0.0, abs_tol=1e-9)
                 and toolhead["estimated_print_time"] >= toolhead["print_time"]
                 and idle_state in ("Idle", "Ready")
                 and not active_job
@@ -366,6 +370,10 @@ class Moonraker:
                     status, sections, "bed_mesh" in available or "bed_mesh" in sections
                 ),
                 homing_profile=_homing_profile(sections, config["settings"]),
+                syringe_home_configured=(
+                    bool(sections.get(STEPPER, {}).get("endstop_pin"))
+                    and f"gcode_macro {SYRINGE_HOME_MACRO.lower()}" in sections
+                ),
             )
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise MoonrakerError(
@@ -449,6 +457,27 @@ class Moonraker:
             )
         timeout = httpx.Timeout(self.timeout_s, read=travel_time + self.timeout_s)
         self._move_and_wait(f"G1 {coordinates} F{move.speed * 60:.9f}", timeout=timeout)
+
+    def home_syringe(self, before: MachineStatus, reference: float) -> None:
+        verify_syringe_homing_setup(before)
+        before.verify_stationary()
+        if not isfinite(reference):
+            raise ValueError("The syringe controller reference must be finite.")
+        if self._syringe_endstop() not in ("open", "TRIGGERED"):
+            raise MoonrakerError("Moonraker did not report the syringe limit switch.")
+        timeout = httpx.Timeout(self.timeout_s, read=max(self.timeout_s, 120))
+        self._move_and_wait(
+            f"{SYRINGE_HOME_MACRO} REFERENCE={reference:.9f}", timeout=timeout
+        )
+        try:
+            if self._syringe_endstop() != "TRIGGERED":
+                raise MoonrakerError("The syringe limit switch is open after homing.")
+        except MoonrakerError as error:
+            raise UncertainMotion(f"Could not verify syringe homing. {error}") from error
+
+    def _syringe_endstop(self) -> str | None:
+        endstops = self._read_object("/printer/query_endstops/status")
+        return endstops.get(STEPPER, endstops.get("syringe"))
 
     def move_syringe(
         self, config: Stations, target: float, *, aspiration: bool
@@ -536,6 +565,13 @@ def verify_configuration(config: Stations, status: MachineStatus) -> None:
             raise MoonrakerError(
                 "Validated syringe envelope exceeds current Klipper limits."
             )
+
+
+def verify_syringe_homing_setup(status: MachineStatus) -> None:
+    if not status.syringe_home_configured:
+        raise MoonrakerError(
+            "Configure the syringe limit switch and HOME_SYRINGE macro in Klipper first."
+        )
 
 
 def verify_syringe_position(status: MachineStatus, expected: float) -> None:

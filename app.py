@@ -14,14 +14,12 @@ from src.analysis import (
     predict_microsteps,
 )
 from src.automation_ui import render_automation, render_stations
-from src.balance import Balance, MassMeasurement, SimulatedBalance
+from src.balance import Balance, MassMeasurement
 from src.calibration import (
-    BalanceMode,
     CalibrationSession,
     create_measurement_record,
     create_session,
     movement_equivalents,
-    simulation_demo_records,
 )
 from src.config import BALANCE, CALIBRATION
 from src.hardware_access import BalanceInUse, manual_kern_balance
@@ -50,16 +48,12 @@ st.set_page_config(
 
 def _manual_balance() -> Balance | None:
     session = st.session_state.get("active_session")
-    if session is not None and session.mode == "real":
+    if session is None or session.mode == "real":
         return manual_kern_balance
-    return st.session_state.get("simulated_balance_driver")
+    return None
 
 
 def _clear_manual_session() -> None:
-    balance = st.session_state.get("simulated_balance_driver")
-    if balance is not None:
-        balance.disconnect()
-    st.session_state["simulated_balance_driver"] = None
     st.session_state["last_measurement"] = None
     st.session_state["trial_initial"] = None
     st.session_state["trial_final"] = None
@@ -73,17 +67,9 @@ def _on_session_change() -> None:
 
 def _create_session_from_form() -> None:
     try:
-        mode: BalanceMode = (
-            "simulation"
-            if st.session_state["new_session_mode"] == "Simulation"
-            else "real"
-        )
         session = create_session(
             name=st.session_state["new_session_name"],
-            operator=st.session_state["new_session_operator"],
             syringe_id=st.session_state["new_session_syringe"],
-            notes=st.session_state["new_session_notes"],
-            mode=mode,
             water_temperature_c=st.session_state["new_session_temperature"],
             repetitions_per_point=st.session_state["new_session_repetitions"],
             required_stable_readings=st.session_state["new_session_stable_readings"],
@@ -92,16 +78,12 @@ def _create_session_from_form() -> None:
             full_steps_per_rotation=st.session_state["new_session_full_steps"],
             microsteps=st.session_state["new_session_microsteps"],
             rotation_distance_mm=st.session_state["new_session_rotation_distance"],
-            leakage_validated=st.session_state["new_session_leakage"]
-            if mode == "real"
-            else None,
+            leakage_validated=False,
         )
         storage.create_session(session)
         _clear_manual_session()
         st.session_state["session_picker"] = session.session_id
-        st.session_state["session_message"] = (
-            f"Created session {session.name} ({session.mode})."
-        )
+        st.session_state["session_message"] = f"Created session {session.name}."
     except STORAGE_ERRORS as error:
         st.session_state["session_error"] = str(error)
 
@@ -110,8 +92,6 @@ def _read_balance(*, stable: bool) -> MassMeasurement:
     balance = _manual_balance()
     if balance is None or not balance.is_connected:
         raise ConnectionError("Connect to a balance before requesting a reading.")
-    if isinstance(balance, SimulatedBalance):
-        balance.set_mass(st.session_state["simulated_mass_g"])
     if stable:
         session: CalibrationSession = st.session_state["active_session"]
         return balance.read_stable_mass(
@@ -136,14 +116,10 @@ def _capture_measurement(
         return None
 
 
-def _connect_balance(session: CalibrationSession) -> None:
+def _connect_balance() -> None:
     try:
-        _clear_manual_session()
-        if session.mode == "simulation":
-            balance = SimulatedBalance()
-            balance.connect()
-            st.session_state["simulated_balance_driver"] = balance
-        else:
+        if _manual_balance() is not None:
+            _clear_manual_session()
             manual_kern_balance.connect()
     except BalanceInUse:
         st.session_state["balance_error"] = (
@@ -166,17 +142,61 @@ def _disconnect_from_panel() -> None:
         st.session_state["balance_error"] = str(error)
 
 
+def _render_balance_panel(*, has_session: bool) -> bool:
+    balance_driver = _manual_balance()
+    connected = balance_driver is not None and balance_driver.is_connected
+    with st.container(gap="small", border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.subheader("Balance", anchor=False, width="content")
+            if connected:
+                st.badge("Connected", icon=":material/check_circle:", color="green")
+                st.button(
+                    "Disconnect",
+                    key="disconnect_balance",
+                    on_click=_disconnect_from_panel,
+                )
+            elif balance_driver is not None:
+                st.button(
+                    "Connect kern balance",
+                    key="connect_balance",
+                    on_click=_connect_balance,
+                    type="primary",
+                    icon=":material/link:",
+                )
+        with st.container(horizontal=True, gap="small"):
+            st.button(
+                "Read weight",
+                disabled=not connected,
+                key="read_weight",
+                on_click=_capture_measurement,
+                kwargs={"stable": False},
+            )
+            st.button(
+                "Read stable weight",
+                disabled=not connected or not has_session,
+                key="read_stable_weight",
+                on_click=_capture_measurement,
+                kwargs={"stable": True},
+            )
+        latest: MassMeasurement | None = st.session_state.get("last_measurement")
+        if latest is not None:
+            reading = "stable" if latest.stable else "live"
+            st.write(
+                f"**{latest.mass_g:.4f} g** · {latest.mass_mg:.1f} mg · {reading} · "
+                f"{latest.timestamp:%H:%M:%S %Z}"
+            )
+        if st.session_state.get("balance_error"):
+            st.error(st.session_state["balance_error"])
+    return connected
+
+
 def _trial_settings() -> dict[str, str | float | int]:
     return {
         "session_id": st.session_state["active_session"].session_id,
         "movement": float(st.session_state["commanded_movement"]),
         "movement_unit": st.session_state["movement_unit"],
         "repetition": int(st.session_state["repetition_number"]),
-        "balance_epoch": (
-            manual_kern_balance.epoch
-            if st.session_state["active_session"].mode == "real"
-            else 0
-        ),
+        "balance_epoch": manual_kern_balance.epoch,
     }
 
 
@@ -205,7 +225,7 @@ def _capture_trial_mass(slot: str) -> None:
 
 def _session_form(sessions: list[CalibrationSession]) -> None:
     with st.sidebar:
-        st.header("EasyAnalysis")
+        st.header("EasyAnalysis", anchor=False)
         if sessions:
             session_by_id = {session.session_id: session for session in sessions}
             current_id = st.session_state.get("session_picker")
@@ -219,20 +239,15 @@ def _session_form(sessions: list[CalibrationSession]) -> None:
                 on_change=_on_session_change,
             )
         with (
-            st.expander("New session", expanded=not sessions),
+            st.expander(
+                "New session", expanded=not sessions, icon=":material/add_circle:"
+            ),
             st.form("create_session_form", border=False),
         ):
             st.text_input(
                 "Session name", value="P1 water calibration", key="new_session_name"
             )
             st.text_input("Syringe identifier", value="P1", key="new_session_syringe")
-            st.text_input("Operator (optional)", key="new_session_operator")
-            st.selectbox(
-                "Balance mode",
-                ["Real hardware", "Simulation"],
-                key="new_session_mode",
-                help="Choose Simulation to practice the workflow without a physical balance.",
-            )
             st.number_input(
                 "Water temperature (°C)",
                 min_value=0.0,
@@ -249,10 +264,6 @@ def _session_form(sessions: list[CalibrationSession]) -> None:
                 value=CALIBRATION.repetitions,
                 step=1,
                 key="new_session_repetitions",
-            )
-            st.text_area("Session notes (optional)", key="new_session_notes")
-            st.checkbox(
-                "Syringe leakage repair has been validated", key="new_session_leakage"
             )
             with st.popover("Advanced settings", width="stretch"):
                 st.markdown("**Balance stability**")
@@ -305,6 +316,7 @@ def _session_form(sessions: list[CalibrationSession]) -> None:
                 "Create session",
                 on_click=_create_session_from_form,
                 type="primary",
+                icon=":material/add:",
                 width="stretch",
             )
 
@@ -327,7 +339,6 @@ def _change_session_status(session_id: str, status: str) -> None:
 
 
 for state_key, default in (
-    ("simulated_balance_driver", None),
     ("last_measurement", None),
     ("balance_error", None),
     ("trial_initial", None),
@@ -337,7 +348,7 @@ for state_key, default in (
     if state_key not in st.session_state:
         st.session_state[state_key] = default
 
-st.title("P1 syringe calibration", anchor=False)
+st.title("P1 syringe calibration", anchor=False, icon=":material/science:")
 
 try:
     available_sessions = storage.list_sessions()
@@ -370,6 +381,9 @@ if stations_tab.open:
     st.stop()
 
 if active_session is None:
+    if hardware_tab.open:
+        with hardware_tab:
+            _render_balance_panel(has_session=False)
     for tab in (hardware_tab, records_tab, analysis_tab):
         if tab.open:
             tab.info("Create a session in the sidebar to get started.")
@@ -381,22 +395,19 @@ if active_session is None:
 records = storage.load_records(active_session.session_id)
 temperature_density = water_density_g_ml(active_session.water_temperature_c)
 automated_session = storage.automation_context(active_session.session_id) is not None
-session_open = active_session.status == "open" and not automated_session
-simulation_mode = active_session.mode == "simulation"
+historical_simulation = active_session.mode == "simulation"
+session_open = (
+    active_session.status == "open"
+    and not automated_session
+    and not historical_simulation
+)
 accepted_count = sum(row["included"] for row in records)
 if not history_tab.open:
     with st.sidebar:
-        if simulation_mode or not session_open:
-            st.caption(
-                " · ".join(
-                    label
-                    for label in (
-                        "Simulation" if simulation_mode else "",
-                        "Read-only" if not session_open else "",
-                    )
-                    if label
-                )
-            )
+        if historical_simulation:
+            st.caption("Simulated session · Read-only")
+        elif not session_open:
+            st.caption("Read-only")
         st.caption(
             f"Syringe {active_session.syringe_id} · Water {active_session.water_temperature_c:.1f} °C"
         )
@@ -415,69 +426,10 @@ if message := st.session_state.pop("measurement_saved", None):
     st.success(message)
 
 with hardware_tab:
-    balance_driver = _manual_balance()
-    connected = balance_driver is not None and balance_driver.is_connected
-    with st.container(gap="small"):
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.subheader("Balance", anchor=False, width="content")
-            st.caption("Connected" if connected else "Disconnected")
-            if connected:
-                st.button(
-                    "Disconnect",
-                    key="disconnect_balance",
-                    on_click=_disconnect_from_panel,
-                )
-            else:
-                st.button(
-                    "Connect balance",
-                    key="connect_balance",
-                    on_click=_connect_balance,
-                    args=(active_session,),
-                    type="primary",
-                )
-        if simulation_mode:
-            st.number_input(
-                "Simulated mass (g)",
-                min_value=0.0,
-                step=0.1,
-                format="%.4f",
-                key="simulated_mass_g",
-                help="Set the mass the simulated balance will return on the next reading.",
-            )
-
-        with st.expander("Balance tools"):
-            if not simulation_mode:
-                st.caption(
-                    f"KERN ADB 200-4 · {BALANCE.port} at {BALANCE.baudrate} baud. "
-                    "Use the RS232 null modem and USB adapter."
-                )
-            with st.container(horizontal=True, gap="small"):
-                st.button(
-                    "Read weight",
-                    disabled=not connected,
-                    key="read_weight",
-                    on_click=_capture_measurement,
-                    kwargs={"stable": False},
-                )
-                st.button(
-                    "Read stable weight",
-                    disabled=not connected,
-                    key="read_stable_weight",
-                    on_click=_capture_measurement,
-                    kwargs={"stable": True},
-                )
-            latest: MassMeasurement | None = st.session_state.get("last_measurement")
-            if latest is not None:
-                reading = "stable" if latest.stable else "live"
-                st.write(
-                    f"**{latest.mass_g:.4f} g** · {latest.mass_mg:.1f} mg · {reading} · "
-                    f"{latest.timestamp:%H:%M:%S %Z}"
-                )
-        if st.session_state.get("balance_error"):
-            st.error(st.session_state["balance_error"])
+    connected = _render_balance_panel(has_session=True)
 
     with st.container():
-        st.header("Manual trial", anchor=False)
+        st.header("Manual trial", anchor=False, divider="violet")
         if not session_open:
             st.info(
                 "This session is read-only. Select an open session to record trials."
@@ -547,15 +499,12 @@ with hardware_tab:
             elif initial is None:
                 st.caption("Put the empty receiving container on the balance.")
             elif final is None:
-                instruction = (
-                    "Set the simulated mass after dispensing."
-                    if simulation_mode
-                    else "Dispense the water manually, then return the container to the balance."
+                st.caption(
+                    "Dispense the water manually, then return the container to the balance."
                 )
-                st.caption(instruction)
 
         steps = st.grid(2, min_column_width=220)
-        with steps.cell(), st.container(gap="small"):
+        with steps.cell(), st.container(gap="small", border=True):
             st.metric("Initial mass", f"{initial.mass_g:.4f} g" if initial else "—")
             st.button(
                 "Weigh before",
@@ -568,7 +517,7 @@ with hardware_tab:
                 on_click=_capture_trial_mass,
                 args=("trial_initial",),
             )
-        with steps.cell(), st.container(gap="small"):
+        with steps.cell(), st.container(gap="small", border=True):
             st.metric("Final mass", f"{final.mass_g:.4f} g" if final else "—")
             st.button(
                 "Weigh after",
@@ -608,6 +557,7 @@ with hardware_tab:
             st.button(
                 "Save measurement",
                 type="primary",
+                icon=":material/save:",
                 disabled=not session_open or net_mass_g is None or net_mass_g <= 0,
                 key="save_measurement",
             )
@@ -637,7 +587,7 @@ with hardware_tab:
                 st.error(str(error))
 
 with records_tab:
-    st.header("Measurements", anchor=False)
+    st.header("Measurements", anchor=False, divider="violet")
     if records:
         st.caption(f"{accepted_count} of {len(records)} included in analysis")
     if records:
@@ -687,23 +637,18 @@ with records_tab:
         )
 
 with analysis_tab:
-    st.header("Analysis", anchor=False)
-    with st.popover("Demo data"):
-        show_demo = st.toggle("Show example measurements", key="show_simulation_demo")
-    analysis_records = simulation_demo_records() if show_demo else records
-    if show_demo:
-        st.warning("Example data. Use measured data for calibration and exports.")
+    st.header("Analysis", anchor=False, divider="violet")
 
-    if records and not show_demo:
+    if records:
         with st.expander("Download measurements"):
             download_csvs(active_session.session_id, records, prefix="analysis")
 
-    if not analysis_records:
+    if not records:
         st.info("A curve needs measurements at two or more movement settings.")
     else:
         try:
-            stats = descriptive_statistics(analysis_records)
-            statistic_cols = st.columns(3)
+            stats = descriptive_statistics(records)
+            statistic_cols = st.columns(3, border=True)
             statistic_cols[0].metric(
                 "Measurements used",
                 f"{stats.valid_measurements} / {stats.valid_measurements + stats.excluded_measurements}",
@@ -731,7 +676,7 @@ with analysis_tab:
             )
             model: CalibrationModel | None = None
             try:
-                model = fit_volume_model(analysis_records)
+                model = fit_volume_model(records)
             except ValueError as error:
                 st.info(str(error))
 
@@ -752,8 +697,8 @@ with analysis_tab:
                         f"{format_steps(model.maximum_microsteps)} microsteps. Provisional fit."
                     )
                 graph_col1, graph_col2 = st.columns(2)
-                volume_plot = calibration_figure(analysis_records, model, "volume")
-                mass_plot = calibration_figure(analysis_records, model, "mass")
+                volume_plot = calibration_figure(records, model, "volume")
+                mass_plot = calibration_figure(records, model, "mass")
                 graph_col1.plotly_chart(
                     volume_plot,
                     alt="Individual and mean calculated water volumes across commanded syringe movements",
@@ -764,8 +709,8 @@ with analysis_tab:
                     alt="Individual and mean dispensed water masses across commanded syringe movements",
                     key="mass_calibration_plot",
                 )
-                residual_plot = residuals_figure(analysis_records, model)
-                repeatability_plot = repeatability_figure(analysis_records)
+                residual_plot = residuals_figure(records, model)
+                repeatability_plot = repeatability_figure(records)
                 with st.expander("Residuals and repeatability"):
                     residual_col, repeatability_col = st.columns(2)
                     residual_col.plotly_chart(
@@ -779,7 +724,7 @@ with analysis_tab:
                         key="repeatability_plot",
                     )
 
-                if not show_demo and not model.simulated:
+                if not model.simulated:
                     with st.expander("Predict movement from volume"):
                         desired_volume = st.number_input(
                             "Desired water volume (mL)",
@@ -814,7 +759,6 @@ with analysis_tab:
                         except ValueError as error:
                             st.error(str(error))
 
-                if not show_demo:
                     source_ids = [
                         record["measurement_id"]
                         for record in records

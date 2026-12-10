@@ -39,6 +39,7 @@ LIVE_WEIGHING_RUNS = ("wet_trial", "repeated")
 class State(StrEnum):
     IDLE = "IDLE"
     PREFLIGHT = "PREFLIGHT"
+    HOME_SYRINGE = "HOME_SYRINGE"
     MEASURE_INITIAL_MASS = "MEASURE_INITIAL_MASS"
     MOVE_TO_SOURCE = "MOVE_TO_SOURCE"
     ASPIRATE = "ASPIRATE"
@@ -72,6 +73,7 @@ class Request:
     expected_start: XYZ | None = None
     simulation_fixture: Stations = SIMULATION_STATIONS
     api_key: str = field(default="", repr=False)
+    home_syringe: bool = False
 
     @property
     def stations(self) -> Stations:
@@ -90,6 +92,8 @@ class Request:
             "repeated",
         ):
             raise ValueError("Unknown commissioning stage.")
+        if self.home_syringe and self.kind not in ("dry_syringe", *LIVE_WEIGHING_RUNS):
+            raise ValueError("Syringe homing is available for live syringe runs.")
         if self.kind == "simulation":
             if self.version is not None or self.session.mode != "simulation":
                 raise ValueError(
@@ -100,7 +104,7 @@ class Request:
             and self.version.firmware_key
             and self.authorized
             and self.fixture_verified
-            and self.reference_verified
+            and (self.reference_verified or self.home_syringe)
             and self.session.operator
             and self.session.mode == "real"
             and self.session.leakage_validated is not None
@@ -280,6 +284,20 @@ class LiveMotion(LiveXYZMotion):
         self.telemetry = status.syringe_position is not None
         self.motor_was_enabled |= status.syringe_enabled is True
         return status.xyz
+
+    def home_syringe(self, expected_start: XYZ) -> None:
+        status = self._verified_status()
+        if not same_position(status.xyz, expected_start):
+            raise ValueError(
+                "The live start position changed after preview. Inspect and plan again."
+            )
+        if canonical_position(self.config, status.xyz)[2] != self.config.travel_z:
+            raise ValueError(
+                "Place the toolhead at the validated travel height before homing the syringe."
+            )
+        self.client.home_syringe(status, self.config.controller_reference)
+        self.motor_was_enabled = True
+        self._after_motion()
 
     def syringe(self, stroke: SyringeStroke, *, aspiration: bool) -> None:
         self.verify()
@@ -542,6 +560,13 @@ class Run:
 
     def _work(self, motion: Motion, balance: Balance | None) -> None:
         config = self.request.stations
+        if self.request.home_syringe:
+            with self.condition:
+                if self.stopping:
+                    raise Cancelled("Stopped before syringe homing.")
+            assert isinstance(motion, LiveMotion) and self.request.expected_start is not None
+            self.transition(State.HOME_SYRINGE, message="Finding the syringe reference.")
+            motion.home_syringe(self.request.expected_start)
         start = motion.verify(reference=True)
         if self.request.expected_start is not None and not same_position(
             start, self.request.expected_start
@@ -654,6 +679,7 @@ class Worker:
                 request.version,
                 {
                     "steps": steps,
+                    "home_syringe": request.home_syringe,
                     "available_water_g": request.available_water_g,
                     "stations": asdict(request.stations),
                     "start_xyz": request.expected_start,

@@ -6,7 +6,6 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 from src import storage
-from src.automation import worker
 from src.automation_storage import current_stations, save_stations
 from src.balance import MassMeasurement
 from src.calibration import create_measurement_record, create_session
@@ -71,7 +70,7 @@ def test_real_balance_connection_can_be_reused_after_browser_reload(
     reopened.button(key="disconnect_balance").click().run()
 
 
-def test_automated_simulation_is_available_without_a_manual_session(
+def test_automated_live_controls_require_station_setup_without_a_manual_session(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
@@ -79,17 +78,13 @@ def test_automated_simulation_is_available_without_a_manual_session(
     app.session_state["calibration_tab"] = "Automated"
     app.run()
     assert not app.exception
-    app.button(key="auto_preview_button").click().run()
-    assert app.dataframe
-    app.number_input(key="auto_reps_simulation").set_value(1).run()
-    app.button(key="auto_start").click().run()
+    assert not any(toggle.key == "auto_sim" for toggle in app.toggle)
+    assert "Simulation" not in app.selectbox(key="auto_kind").options
+    app.selectbox(key="auto_kind").select("wet_trial").run()
     assert not app.exception
-    assert worker.current is not None
-    worker.current.thread.join(5)
-    app.run()
-    assert not app.exception
-    assert len(app.get("plotly_chart")) == 4
-    assert len(storage.list_sessions()) == 1
+    assert app.button(key="auto_preview_button").disabled
+    assert app.button(key="auto_start").disabled
+    assert not storage.list_sessions()
 
 
 def test_station_configuration_starts_without_physical_coordinates(
@@ -164,7 +159,6 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
     assert current_stations() == saved
 
     reopened.session_state["calibration_tab"] = "Automated"
-    reopened.session_state["auto_sim"] = False
     reopened.session_state["auto_kind"] = "wet_trial"
     reopened.run()
     assert not reopened.exception
@@ -260,23 +254,28 @@ def test_app_analysis_saves_model_with_calibration_metadata(tmp_path, monkeypatc
     assert table.value["Calculated volume (mL)"].iloc[-1] == record.calculated_volume_ml
 
 
-def test_simulated_manual_trial_can_be_resumed_and_seen_in_history(
+def test_saved_simulated_trial_is_read_only_and_visible_in_history(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     session = create_session(name="Simulated manual trial", mode="simulation")
     storage.create_session(session)
+    timestamp = datetime.now(UTC)
+    record = create_measurement_record(
+        session,
+        movement=1,
+        movement_unit="mm",
+        repetition=1,
+        initial=MassMeasurement(20.0, timestamp, True, True),
+        final=MassMeasurement(20.1, timestamp, True, True),
+    )
+    storage.append_record(session.session_id, record)
     app = AppTest.from_file(str(APP_PATH)).run()
-    app.number_input(key="simulated_mass_g").set_value(20.0)
-    app.button(key="connect_balance").click().run()
-    app.button(key="capture_initial").click().run()
-    app.number_input(key="simulated_mass_g").set_value(20.1)
-    app.button(key="capture_final").click().run()
-    app.button(key="save_measurement").click().run()
     assert not app.exception
-    (record,) = storage.load_records(session.session_id)
-    assert record["measurement_status"] == "accepted"
-    assert record["simulated"] is True
+    assert not any(widget.key == "new_session_mode" for widget in app.selectbox)
+    assert not any(widget.key == "simulated_mass_g" for widget in app.number_input)
+    assert not any(button.key == "connect_balance" for button in app.button)
+    assert app.button(key="capture_initial").disabled
     assert app.button(key="save_measurement").disabled
 
     reopened = AppTest.from_file(str(APP_PATH))
@@ -285,10 +284,8 @@ def test_simulated_manual_trial_can_be_resumed_and_seen_in_history(
     assert not reopened.exception
     assert reopened.selectbox(key="history_session").value == session.session_id
     assert any("No production model" in info.value for info in reopened.caption)
-    reopened.button(key="complete_session").click().run()
-    assert not reopened.exception
-    assert reopened.button(key="capture_initial").disabled
-    assert storage.load_session(session.session_id).status == "completed"
+    (saved,) = storage.load_records(session.session_id)
+    assert saved["simulated"] is True
 
 
 def test_history_reopens_saved_fit_and_compares_compatible_sessions(

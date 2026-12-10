@@ -28,12 +28,12 @@ from src.moonraker import (
     Moonraker,
     MoonrakerError,
     verify_configuration,
+    verify_syringe_homing_setup,
     verify_xyz_configuration,
 )
 from src.plots import calibration_figure, repeatability_figure, residuals_figure
 from src.stations import (
     SETTING_LABELS,
-    SIMULATION_STATIONS,
     StationDraft,
     Stations,
     XYZRoute,
@@ -41,7 +41,12 @@ from src.stations import (
 from src.syringe import stroke_for
 from src.ui_format import format_xyz, number_columns
 from src.volume import water_density_g_ml
-from src.xyz_route import outstanding_xyz_route, preview_xyz_route, route_worker
+from src.xyz_route import (
+    Destination,
+    outstanding_xyz_route,
+    preview_xyz_route,
+    route_worker,
+)
 
 UI_ERRORS = (ValueError, MoonrakerError, OSError, sqlite3.Error)
 KINDS = {
@@ -51,7 +56,6 @@ KINDS = {
     "balance_move": "Balance station movement test",
     "dry_syringe": "Dry syringe stroke",
     "repeated": "Repeated calibration",
-    "simulation": "Simulation",
 }
 SETTING_FORMATS = {
     "aspiration_settle": "%.1f",
@@ -80,8 +84,8 @@ TRIAL_FORMATS = {
 }
 
 
-def _status(connection: Connection, key: str) -> MachineStatus:
-    with HardwareLease(automation=True), Moonraker(connection, key) as client:
+def _status(connection: Connection) -> MachineStatus:
+    with HardwareLease(automation=True), Moonraker(connection) as client:
         return client.status()
 
 
@@ -98,7 +102,7 @@ def _status_caption(status: MachineStatus) -> None:
 
 
 def render_stations() -> None:
-    st.header("Station setup", anchor=False)
+    st.header("Station setup", anchor=False, divider="violet")
     saved = repository.current_stations()
     suffix = f"station_{saved.version if saved else 'new'}"
     cfg = saved.draft.data if saved else {}
@@ -150,69 +154,26 @@ def render_stations() -> None:
             key=f"{suffix}_timeout",
             disabled=blocked,
         )
-        api_key = st.text_input(
-            "Moonraker API key (optional)",
-            type="password",
-            key="station_api_key",
-            disabled=blocked,
-        )
     connection = Connection(url.strip(), timeout)
 
     render_machine_control(
-        connection, api_key, saved.version if saved else None, cfg.get("travel_z")
+        connection, saved.version if saved else None, cfg.get("travel_z")
     )
 
-    with st.popover("Capture coordinates"):
-        capture = st.selectbox(
-            "Capture destination",
-            (
-                "Current position only",
-                "Safe travel Z",
-                "Water approach",
-                "Water aspiration",
-                "Balance approach",
-                "Balance dispensing",
-            ),
-            disabled=blocked,
-        )
-        read = st.button("Capture XYZ", disabled=blocked, key="station_capture")
-    try:
-        if read:
-            status = _status(connection, api_key)
-            status.verify_stationary()
-            st.session_state[f"{suffix}_capture"] = (connection, status)
-            x, y, z = (round(value, 6) for value in status.xyz)
-            if capture == "Safe travel Z":
-                st.session_state[f"{suffix}_travel_z"] = z
-            elif capture != "Current position only":
-                name, height = capture.lower().split()
-                old_xy = tuple(
-                    st.session_state.get(f"{suffix}_{name}_{axis}")
-                    for axis in ("x", "y")
-                )
-                field = "approach_z" if height == "approach" else "work_z"
-                if old_xy != (x, y):
-                    other = "work_z" if field == "approach_z" else "approach_z"
-                    st.session_state[f"{suffix}_{name}_{other}"] = None
-                st.session_state[f"{suffix}_{name}_x"] = x
-                st.session_state[f"{suffix}_{name}_y"] = y
-                st.session_state[f"{suffix}_{name}_{field}"] = z
-    except UI_ERRORS as error:
-        st.session_state.pop(f"{suffix}_capture", None)
-        st.error(str(error))
-    if (captured := st.session_state.get(f"{suffix}_capture")) and captured[
-        0
-    ] == connection:
-        _status_caption(captured[1])
-
     data: dict = {}
-    with st.grid(2, min_column_width=260) as stations:
+    with st.grid(2, min_column_width=260, border=True) as stations:
         for key, title, action, baseline in (
             ("water", "Water source", "Aspiration", cfg.get("source", {})),
             ("balance", "Weighing station", "Dispensing", cfg.get("balance", {})),
         ):
             with stations.cell():
-                st.subheader(title, anchor=False)
+                st.subheader(
+                    title,
+                    anchor=False,
+                    icon=":material/water_drop:"
+                    if key == "water"
+                    else ":material/scale:",
+                )
                 values = {}
                 with st.grid(2, min_column_width=110):
                     for field, label in (
@@ -288,77 +249,61 @@ def render_stations() -> None:
             disabled=blocked,
         )
     with st.container(horizontal=True):
-        save = st.button("Save draft", key="stations_save", disabled=blocked)
+        save = st.button("Save", key="stations_save", disabled=blocked)
         validate_xyz = st.button(
             "Validate XYZ route",
             key="stations_validate_xyz",
             disabled=blocked,
         )
-        with st.popover("Revision options"):
-            invalidate = st.button(
-                "Remove validation",
-                key="stations_invalidate",
-                disabled=blocked
-                or not (saved and (saved.firmware_key or saved.xyz_firmware_key)),
-            )
-    if save or validate or validate_xyz or invalidate:
+    if save or validate or validate_xyz:
         try:
-            if invalidate:
-                assert saved is not None
-                revision = repository.save_stations(
-                    saved.draft,
-                    saved.connection,
-                    saved.version,
-                    operator=saved.operator,
-                )
-            else:
-                draft = StationDraft(data)
-                options = {}
-                if validate or validate_xyz:
-                    issues = draft.validation_errors(xyz_only=validate_xyz)
-                    try:
-                        connection.validate()
-                    except ValueError as error:
-                        issues.append(str(error))
-                    if not supervisor.strip():
-                        issues.append("Enter the operator validating the fixture.")
-                    if not (xyz_checked if validate_xyz else checked):
-                        issues.append(
-                            "Confirm that you verified the fixture and safety limits."
-                        )
-                    if issues:
-                        st.error(
-                            "Check these settings before validating.\n\n"
-                            + "\n".join(f"- {issue}" for issue in issues)
-                        )
-                        return
-                    status = _status(connection, api_key)
-                    if validate_xyz:
-                        route = draft.for_xyz()
-                        verify_xyz_configuration(
-                            route,
-                            status,
-                            require_position_in_envelope=False,
-                        )
-                        options = {
-                            "xyz_firmware_key": status.firmware_key,
-                            "xyz_validated_by": supervisor.strip(),
-                        }
-                    else:
-                        candidate = draft.for_motion()
-                        verify_configuration(candidate, status)
-                        preview(candidate, status.xyz)
-                        options = {
-                            "firmware_key": status.firmware_key,
-                            "validated_by": supervisor.strip(),
-                        }
-                revision = repository.save_stations(
-                    draft,
-                    connection,
-                    saved.version if saved else None,
-                    operator=supervisor,
-                    **options,
-                )
+            draft = StationDraft(data)
+            options = {}
+            if validate or validate_xyz:
+                issues = draft.validation_errors(xyz_only=validate_xyz)
+                try:
+                    connection.validate()
+                except ValueError as error:
+                    issues.append(str(error))
+                if not supervisor.strip():
+                    issues.append("Enter the operator validating the fixture.")
+                if not (xyz_checked if validate_xyz else checked):
+                    issues.append(
+                        "Confirm that you verified the fixture and safety limits."
+                    )
+                if issues:
+                    st.error(
+                        "Check these settings before validating.\n\n"
+                        + "\n".join(f"- {issue}" for issue in issues)
+                    )
+                    return
+                status = _status(connection)
+                if validate_xyz:
+                    route = draft.for_xyz()
+                    verify_xyz_configuration(
+                        route,
+                        status,
+                        require_position_in_envelope=False,
+                    )
+                    options = {
+                        "xyz_firmware_key": status.firmware_key,
+                        "xyz_validated_by": supervisor.strip(),
+                    }
+                else:
+                    candidate = draft.for_motion()
+                    verify_configuration(candidate, status)
+                    preview(candidate, status.xyz)
+                    options = {
+                        "firmware_key": status.firmware_key,
+                        "validated_by": supervisor.strip(),
+                    }
+            revision = repository.save_stations(
+                draft,
+                connection,
+                saved.version if saved else None,
+                operator=supervisor,
+                **options,
+            )
         except UI_ERRORS as error:
             st.error(str(error))
         else:
@@ -416,9 +361,7 @@ def _render_preview(
         )
 
 
-def _render_xyz_home_setup(
-    saved: repository.StationVersion, api_key: str, blocked: bool
-) -> None:
+def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> None:
     config, firmware = saved.validated_xyz()
     st.caption(
         f"With P1 parked after homing, check the straight path at its current height "
@@ -441,7 +384,7 @@ def _render_xyz_home_setup(
         disabled=blocked or not (cleared and operator.strip()),
     ):
         try:
-            status = _status(saved.connection, api_key)
+            status = _status(saved.connection)
             draft = StationDraft({**saved.draft.data, "post_homing_xyz": status.xyz})
             candidate = replace(
                 saved,
@@ -473,7 +416,7 @@ def _render_xyz_route(
         st.info("Save the coordinates in Station setup.")
         return
     geometry = saved.draft.data
-    for key, label in (("source", "Water source"), ("balance", "Weighing station")):
+    for key, label in (("source", "Collection point"), ("balance", "Weighing station")):
         station = geometry.get(key) or {}
         xyz = tuple(station.get(axis) for axis in ("x", "y", "work_z"))
         if all(value is not None for value in xyz):
@@ -483,28 +426,16 @@ def _render_xyz_route(
     attempt = outstanding_xyz_route()
     if attempt and not active:
         st.error(attempt["error"] or "An interrupted XYZ route needs inspection.")
-        with st.form("xyz_recovery"):
-            operator = st.text_input("Inspecting operator")
-            api_key = st.text_input(
-                "Moonraker API key (optional)",
-                type="password",
-                value=st.session_state.get("station_api_key", ""),
-            )
-            inspected = st.checkbox(
-                "I inspected P1 and verified motion has stopped and no moves remain queued."
-            )
-            if st.form_submit_button("Record XYZ recovery"):
-                try:
-                    route_worker.recover(
-                        Connection(attempt["moonraker_url"], attempt["timeout_s"]),
-                        api_key,
-                        operator,
-                        inspected=inspected,
-                    )
-                except UI_ERRORS as error:
-                    st.error(str(error))
-                else:
-                    st.rerun()
+        st.caption(
+            "After stopping P1 and clearing any queued moves, clear the test fault."
+        )
+        if st.button("Clear XYZ test fault", key="xyz_clear_fault"):
+            try:
+                route_worker.clear_fault(attempt["attempt_id"])
+            except UI_ERRORS as error:
+                st.error(str(error))
+            else:
+                st.rerun()
         return
     if not (saved.xyz_firmware_key or saved.firmware_key):
         st.info("Validate the XYZ route in **Station setup**.")
@@ -516,21 +447,13 @@ def _render_xyz_route(
         return
     config, _ = saved.validated_xyz()
     blocked = active or worker.active or homing_blocks_start
-    with st.popover("Connection settings"):
-        api_key = st.text_input(
-            "Moonraker API key (optional)",
-            type="password",
-            key="xyz_api_key",
-            value=st.session_state.get("station_api_key", ""),
-            disabled=blocked,
-        )
     home = saved.draft.post_homing_xyz if saved.xyz_firmware_key else None
     if home is None:
         with st.expander("Set home start", expanded=True):
-            _render_xyz_home_setup(saved, api_key, blocked)
+            _render_xyz_home_setup(saved, blocked)
     else:
         with st.expander(f"Home start saved · XYZ {format_xyz(home)} mm"):
-            _render_xyz_home_setup(saved, api_key, blocked)
+            _render_xyz_home_setup(saved, blocked)
     nonce = st.session_state.get("xyz_arm_nonce", 0)
     authorized = st.checkbox(
         "The route is clear and I have exclusive control of P1.",
@@ -538,31 +461,55 @@ def _render_xyz_route(
         disabled=blocked,
     )
 
-    def checked_plan():
-        status = _status(saved.connection, api_key)
-        return status.xyz, preview_xyz_route(saved, status)
-
+    movement_disabled = blocked or not authorized
+    with st.container(horizontal=True):
+        collect = st.button(
+            "Collect",
+            key="xyz_collect",
+            disabled=movement_disabled,
+            type="primary",
+            icon=":material/water_drop:",
+        )
+        weigh = st.button(
+            "Weighing",
+            key="xyz_weigh",
+            disabled=movement_disabled,
+            type="primary",
+            icon=":material/scale:",
+        )
     with st.container(horizontal=True):
         show = st.button("Preview XYZ route", key="xyz_preview", disabled=blocked)
         start = st.button(
             "Run XYZ route",
             key="xyz_start",
-            disabled=blocked or not authorized,
-            type="primary",
+            disabled=movement_disabled,
         )
-    if show or start:
-        if start:
+    destination: Destination | None = None
+    if collect:
+        destination = "source"
+    elif weigh:
+        destination = "balance"
+    move = start or destination is not None
+    if show or move:
+        if move:
             st.session_state["xyz_arm_nonce"] = nonce + 1
         try:
-            position, paths = checked_plan()
-            if start:
-                route_worker.start(saved, position, api_key, authorized=authorized)
+            status = _status(saved.connection)
+            paths = preview_xyz_route(saved, status, destination)
+            if move:
+                route_worker.start(
+                    saved,
+                    status.xyz,
+                    "",
+                    authorized=authorized,
+                    destination=destination,
+                )
             else:
-                _render_preview(config, paths, (), position)
+                _render_preview(config, paths, (), status.xyz)
         except UI_ERRORS as error:
             st.error(str(error))
         else:
-            if start:
+            if move:
                 st.rerun()
     st.fragment(_render_xyz_progress, run_every=0.5 if active else None)(active)
 
@@ -580,61 +527,38 @@ def _render_xyz_progress(was_active: bool) -> None:
 
 
 def render_automation() -> None:
-    st.header("Automated runs", anchor=False)
+    st.header("Automated runs", anchor=False, divider="violet")
     saved = repository.current_stations()
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        simulation = st.toggle("Simulation mode", value=True, key="auto_sim")
-        kind = (
-            "simulation"
-            if simulation
-            else st.selectbox(
-                "Run type",
-                tuple(name for name in KINDS if name != "simulation"),
-                format_func=KINDS.get,
-                key="auto_kind",
-            )
-        )
-    _, homing_attempt = homing_interlock()
-    homing_blocks_start = homing_worker.active or (
-        not simulation and homing_attempt is not None
+    kind = st.selectbox(
+        "Run type", tuple(KINDS), format_func=KINDS.get, key="auto_kind"
     )
+    _, homing_attempt = homing_interlock()
+    homing_blocks_start = homing_worker.active or homing_attempt is not None
     if homing_blocks_start:
         st.info("Finish or recover homing in Station setup before starting a run.")
     if kind == "xyz_route":
         _render_xyz_route(saved, homing_blocks_start)
         return
-    config = SIMULATION_STATIONS if simulation else None
-    if not simulation and saved:
+    config = None
+    if saved:
         if saved.firmware_key:
             config = saved.validated_stations()
         elif not saved.draft.validation_errors():
             config = Stations.from_dict(saved.draft.data)
-    if simulation:
-        st.caption("Simulation uses a virtual printer and balance.")
+    st.warning(
+        "Use the physical emergency stop for an immediate stop. Software Stop waits for a verified checkpoint."
+    )
+    if saved and saved.firmware_key:
+        st.caption(f"Station revision {saved.version} · {saved.connection.url}")
     else:
-        st.warning(
-            "Use the physical emergency stop for an immediate stop. Software Stop waits for a verified checkpoint."
-        )
-        if saved and saved.firmware_key:
-            st.caption(f"Station revision {saved.version} · {saved.connection.url}")
-        else:
-            st.info("Validate the calibration in Station setup before running it live.")
-    api_key = ""
-    if not simulation:
-        with st.popover("Connection settings"):
-            api_key = st.text_input(
-                "Moonraker API key (optional)",
-                type="password",
-                key="auto_api_key",
-                value=st.session_state.get("station_api_key", ""),
-            )
-            if saved and st.button(
-                "Read Klipper status", key="auto_status", disabled=worker.active
-            ):
-                try:
-                    _status_caption(_status(saved.connection, api_key))
-                except UI_ERRORS as error:
-                    st.error(str(error))
+        st.info("Validate the calibration in Station setup before running it live.")
+    if saved and st.button(
+        "Read Klipper status", key="auto_status", disabled=worker.active
+    ):
+        try:
+            _status_caption(_status(saved.connection))
+        except UI_ERRORS as error:
+            st.error(str(error))
     if kind in ("wet_trial", "repeated"):
         st.caption(
             "Disconnect the balance on the Manual tab before automated weighing."
@@ -649,28 +573,7 @@ def render_automation() -> None:
                 route.append(f"{label} at {format_xyz(xyz)} mm")
         if route:
             st.caption(" → ".join(route))
-    if simulation:
-        with (
-            st.expander("Simulation motion settings"),
-            st.grid(4, min_column_width=140),
-        ):
-            settings = {}
-            for tag in (
-                "aspiration_speed",
-                "dispensing_speed",
-                "aspiration_settle",
-                "dispensing_settle",
-            ):
-                settings[tag] = st.number_input(
-                    SETTING_LABELS[tag],
-                    min_value=0.01 if tag.endswith("_speed") else 0.0,
-                    value=float(getattr(SIMULATION_STATIONS, tag)),
-                    step=0.05,
-                    format=SETTING_FORMATS.get(tag, "%.2f"),
-                    key=f"auto_sim_{tag}",
-                )
-        config = replace(SIMULATION_STATIONS, **settings)
-    if config is not None and not simulation and kind not in STATION_TESTS:
+    if config is not None and kind not in STATION_TESTS:
         with st.expander("Syringe timing"), st.grid(4, min_column_width=140):
             for tag in (
                 "aspiration_speed",
@@ -684,8 +587,7 @@ def render_automation() -> None:
     if reset_kind := st.session_state.pop("auto_reset_kind", None):
         for field in ("arm", "reference", "fixture"):
             st.session_state[f"auto_{field}_{reset_kind}"] = False
-    wet = kind in ("simulation", "wet_trial", "repeated")
-    default_steps = "1600, 3200, 6400" if simulation else ""
+    wet = kind in ("wet_trial", "repeated")
     transfer_steps = None
     if kind == "wet_trial":
         transfer_steps = st.number_input(
@@ -699,7 +601,6 @@ def render_automation() -> None:
     steps_text = (
         st.text_input(
             "Stroke settings (microsteps)",
-            value=default_steps,
             key=f"auto_steps_{kind}",
             help="Separate different settings with commas.",
         )
@@ -708,12 +609,12 @@ def render_automation() -> None:
     )
     repetitions = 1
     with st.grid(3, min_column_width=150):
-        if kind in ("simulation", "repeated"):
+        if kind == "repeated":
             repetitions = st.number_input(
                 "Repetitions per point",
                 1,
                 100,
-                3 if simulation else 1,
+                1,
                 step=1,
                 key=f"auto_reps_{kind}",
             )
@@ -730,7 +631,7 @@ def render_automation() -> None:
         water = st.number_input(
             "Usable source water (g)",
             min_value=0.0,
-            value=100.0 if simulation else 0.0,
+            value=0.0,
             step=0.1,
             format="%.4f",
             disabled=not wet,
@@ -751,26 +652,26 @@ def render_automation() -> None:
     else:
         readings, tolerance, timeout = 5, 0.5, 30.0
 
-    operator, reference, fixture, armed, leakage = "", False, False, False, None
-    if not simulation:
-        operator = st.text_input("Supervising operator", key="auto_operator")
-        leakage = st.checkbox(
-            "Syringe leak repair verified",
-            key="auto_leakage",
+    operator = st.text_input("Supervising operator", key="auto_operator")
+    leakage = st.checkbox("Syringe leak repair verified", key="auto_leakage")
+    if not leakage:
+        st.warning(
+            "Measurements stay experimental until the syringe leak repair is verified."
         )
-        if not leakage:
-            st.warning(
-                "Measurements stay experimental until the syringe leak repair is verified."
-            )
-        reference = st.checkbox(
-            "I checked the syringe reference against Klipper.",
-            key=f"auto_reference_{kind}",
-        )
-        fixture = st.checkbox(
-            "I checked clearance, water level and load where applicable, and have exclusive control.",
-            key=f"auto_fixture_{kind}",
-        )
-        armed = st.checkbox("Authorize live motion", key=f"auto_arm_{kind}")
+    home_syringe = kind not in STATION_TESTS and st.checkbox(
+        "Home syringe at start",
+        key=f"auto_home_syringe_{kind}",
+        help="Uses the syringe limit switch and the HOME_SYRINGE macro in Klipper.",
+    )
+    reference = not home_syringe and st.checkbox(
+        "I checked the syringe reference against Klipper.",
+        key=f"auto_reference_{kind}",
+    )
+    fixture = st.checkbox(
+        "I checked toolhead and syringe clearance, water level and load where applicable, and have exclusive control.",
+        key=f"auto_fixture_{kind}",
+    )
+    armed = st.checkbox("Authorize live motion", key=f"auto_arm_{kind}")
 
     steps = ()
     invalid_steps = False
@@ -787,25 +688,25 @@ def render_automation() -> None:
             invalid_steps = True
     signature = (
         kind,
-        saved.version if saved and not simulation else None,
+        saved.version if saved else None,
         steps,
         repetitions,
         config,
+        home_syringe,
     )
 
     def read_plan(*, show_status: bool = False):
-        assert config is not None
-        if simulation:
-            position = (config.source.x, config.source.y, config.travel_z)
-        else:
-            assert saved is not None
-            status = _status(saved.connection, api_key)
-            verify_configuration(config, status)
-            if saved.firmware_key and status.firmware_key != saved.firmware_key:
-                raise ValueError("Klipper configuration changed. Revalidate stations.")
-            position = status.xyz
-            if show_status:
-                _status_caption(status)
+        if saved is None or config is None:
+            raise ValueError("Configure the stations before previewing movement.")
+        status = _status(saved.connection)
+        verify_configuration(config, status)
+        if home_syringe:
+            verify_syringe_homing_setup(status)
+        if saved.firmware_key and status.firmware_key != saved.firmware_key:
+            raise ValueError("Klipper configuration changed. Revalidate stations.")
+        position = status.xyz
+        if show_status:
+            _status_caption(status)
         if kind in ("dry_syringe", "wet_trial", "repeated") and (
             canonical_position(config, position)[2] != config.travel_z
         ):
@@ -842,20 +743,15 @@ def render_automation() -> None:
         not worker.active
         and not homing_blocks_start
         and not route_worker.active
-        and (simulation or outstanding_xyz_route() is None)
+        and outstanding_xyz_route() is None
         and not invalid_steps
-        and (
-            simulation
-            or (
-                saved
-                and saved.firmware_key
-                and armed
-                and reference
-                and fixture
-                and operator.strip()
-                and (kind == "wet_trial" or preview_matches)
-            )
-        )
+        and saved is not None
+        and saved.firmware_key
+        and armed
+        and (reference or home_syringe)
+        and fixture
+        and operator.strip()
+        and (kind == "wet_trial" or preview_matches)
     )
     if st.button(
         KINDS[kind]
@@ -863,20 +759,18 @@ def render_automation() -> None:
         else ("Start calibration" if wet else "Run movement test"),
         key="auto_start",
         type="primary",
+        icon=":material/play_arrow:",
         disabled=not eligible,
     ):
         try:
-            expected_start = None
-            if not simulation:
-                if preview_matches:
-                    expected_start = shown[1]
-                else:
-                    expected_start, _ = read_plan()
+            if preview_matches:
+                expected_start = shown[1]
+            else:
+                expected_start, _ = read_plan()
             session = create_session(
                 name=f"Automated calibration · {KINDS[kind]}",
                 operator=operator,
                 syringe_id="Hamilton 81420 / P1",
-                mode="simulation" if simulation else "real",
                 water_temperature_c=temperature,
                 repetitions_per_point=repetitions,
                 required_stable_readings=readings,
@@ -890,20 +784,18 @@ def render_automation() -> None:
                     kind,
                     steps,
                     water,
-                    version=None if simulation else saved,
+                    version=saved,
                     authorized=armed,
                     reference_verified=reference,
+                    home_syringe=home_syringe,
                     fixture_verified=fixture,
-                    api_key=api_key,
                     expected_start=expected_start,
-                    simulation_fixture=config if simulation else SIMULATION_STATIONS,
                 )
             )
         except UI_ERRORS as error:
             st.error(str(error))
         else:
-            if not simulation:
-                st.session_state["auto_reset_kind"] = kind
+            st.session_state["auto_reset_kind"] = kind
             st.session_state.pop("auto_preview", None)
             st.rerun()
 
@@ -922,7 +814,7 @@ def _render_monitor(was_active: bool) -> None:
         return
     snapshot = run.snapshot()
     st.subheader("Run status", anchor=False)
-    with st.grid(3, min_column_width=145):
+    with st.grid(3, min_column_width=145, border=True):
         st.metric("State", snapshot["state"])
         st.metric("Repetition", snapshot["repetition"] or "—")
         mass = snapshot["mass"]
@@ -995,7 +887,7 @@ def _render_results() -> None:
         list(by_id),
         key="auto_results",
         format_func=lambda key: (
-            f"{KINDS[by_id[key]['kind']]} · {by_id[key]['status']} · {key[:8]}"
+            f"{KINDS.get(by_id[key]['kind'], 'Simulation')} · {by_id[key]['status']} · {key[:8]}"
         ),
     )
     run = by_id[run_id]

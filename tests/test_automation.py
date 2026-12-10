@@ -417,7 +417,6 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
         str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
     )
     app.session_state["calibration_tab"] = "Automated"
-    app.session_state["auto_sim"] = False
     app.session_state["auto_kind"] = "wet_trial"
     app.run()
     assert app.button(key="auto_start").label == "Collect to dispense"

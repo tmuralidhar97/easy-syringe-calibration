@@ -382,7 +382,7 @@ def _compare_sessions(
 
 
 def render_history(sessions: list[CalibrationSession]) -> None:
-    st.header("History", anchor=False)
+    st.header("History", anchor=False, divider="violet")
     if not sessions:
         st.info("No calibration sessions yet.")
         return

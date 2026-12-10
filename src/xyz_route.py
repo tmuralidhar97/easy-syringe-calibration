@@ -6,19 +6,19 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from threading import Event, Lock, Thread
+from typing import Literal
 
 from src.automation import LiveXYZMotion, canonical_position, preview
 from src.automation_storage import StationVersion, _station_version
 from src.hardware_access import HardwareLease
 from src.machine_control import _calibration_block
 from src.moonraker import (
-    Connection,
     MachineStatus,
     Moonraker,
     MoonrakerError,
     verify_xyz_configuration,
 )
-from src.safety import Move, retract, same_position, validate_move
+from src.safety import Move, plan_station, retract, same_position, validate_move
 from src.stations import XYZ, XYZRoute
 from src.storage import _database, _unresolved_homing, _unresolved_xyz_route
 from src.ui_format import format_xyz
@@ -26,6 +26,7 @@ from src.ui_format import format_xyz
 logger = logging.getLogger(__name__)
 
 ENTRY_PHASE = "Travel from post-homing position"
+Destination = Literal["source", "balance"]
 
 
 def home_entry_plan(route: XYZRoute, home: XYZ) -> tuple[XYZRoute, tuple[Move, ...]]:
@@ -61,32 +62,44 @@ def home_entry_plan(route: XYZRoute, home: XYZ) -> tuple[XYZRoute, tuple[Move, .
 
 
 def _route_plan(
-    version: StationVersion, start: XYZ
+    version: StationVersion, start: XYZ, destination: Destination | None = None
 ) -> tuple[XYZRoute | None, dict[str, tuple[Move, ...]]]:
     route, _ = version.validated_xyz()
     home = version.draft.post_homing_xyz if version.xyz_firmware_key else None
+    entry = None
+    paths = {}
     if home is not None and same_position(start, home):
         entry, moves = home_entry_plan(route, home)
-        entrance = (route.source.x, route.source.y, route.travel_z)
-        return entry, {ENTRY_PHASE: moves, **preview(route, entrance)}
+        paths[ENTRY_PHASE] = moves
+        start = (route.source.x, route.source.y, route.travel_z)
+    position = canonical_position(route, start)
     try:
-        route.check_xyz(canonical_position(route, start))
+        route.check_xyz(position)
     except ValueError as error:
         raise ValueError(
             f"P1 is at XYZ {format_xyz(start)} mm, outside the validated station route. "
             "Use Set home start to save its post-homing position, or start inside the validated station route."
         ) from error
-    return None, preview(route, start)
+    if destination is None:
+        return entry, {**paths, **preview(route, position)}
+    station, phase = {
+        "source": (route.source, "Moving to collection point"),
+        "balance": (route.balance, "Moving to weighing point"),
+    }[destination]
+    paths[phase] = (
+        () if position == station.work else plan_station(route, position, station)
+    )
+    return entry, paths
 
 
 def preview_xyz_route(
-    version: StationVersion, status: MachineStatus
+    version: StationVersion, status: MachineStatus, destination: Destination | None = None
 ) -> dict[str, tuple[Move, ...]]:
     route, firmware = version.validated_xyz()
     verify_xyz_configuration(route, status, require_position_in_envelope=False)
     if status.firmware_key != firmware:
         raise MoonrakerError("Klipper configuration changed. Revalidate the XYZ route.")
-    entry, paths = _route_plan(version, status.xyz)
+    entry, paths = _route_plan(version, status.xyz, destination)
     if entry is not None:
         verify_xyz_configuration(entry, status, require_position_in_envelope=False)
     return paths
@@ -167,12 +180,13 @@ class RouteWorker:
         api_key: str,
         *,
         authorized: bool,
+        destination: Destination | None = None,
     ) -> None:
         if not authorized:
             raise ValueError(
                 "Confirm clearance and authorization for the supervised XYZ route."
             )
-        _route_plan(version, expected_start)
+        _route_plan(version, expected_start, destination)
         with self.lock:
             if self.active:
                 raise ValueError("An XYZ route test is already running.")
@@ -181,7 +195,7 @@ class RouteWorker:
             self.progress = RouteProgress("Checking P1")
             self.thread = Thread(
                 target=self._execute,
-                args=(version, expected_start, api_key, lease),
+                args=(version, expected_start, api_key, lease, destination),
                 daemon=True,
                 name="xyz-route-worker",
             )
@@ -197,13 +211,14 @@ class RouteWorker:
         expected_start: XYZ,
         api_key: str,
         lease: HardwareLease,
+        destination: Destination | None,
     ) -> None:
         attempt_id = None
         with lease:
             try:
                 route, firmware = version.validated_xyz()
                 with Moonraker(version.connection, api_key) as client:
-                    entry, paths = _route_plan(version, expected_start)
+                    entry, paths = _route_plan(version, expected_start, destination)
                     motion = RouteMotion(client, entry or route, firmware)
                     home = version.draft.post_homing_xyz if entry is not None else None
                     motion.position = (
@@ -238,7 +253,13 @@ class RouteWorker:
                                 return
                             motion.move(move)
                 _finish(attempt_id, "completed")
-                self.progress = RouteProgress("XYZ route complete")
+                self.progress = RouteProgress(
+                    {
+                        None: "XYZ route complete",
+                        "source": "At the collection point",
+                        "balance": "At the weighing point",
+                    }[destination]
+                )
             except Exception as error:
                 message = str(error)
                 if attempt_id is not None:
@@ -251,34 +272,22 @@ class RouteWorker:
                 logger.exception("XYZ route stopped")
                 self.progress = RouteProgress("XYZ route stopped", message)
 
-    def recover(
-        self, connection: Connection, api_key: str, operator: str, *, inspected: bool
-    ) -> None:
-        if not (inspected and operator.strip()):
-            raise ValueError("Confirm the inspection and enter the operator's name.")
+    def clear_fault(self, attempt_id: int) -> None:
         with self.lock, HardwareLease(automation=True):
-            attempt = outstanding_xyz_route()
-            if self.active or attempt is None:
-                raise ValueError(
-                    "There is no interrupted XYZ route ready for recovery."
-                )
-            if attempt["moonraker_url"] != connection.url:
-                raise ValueError("Use the Moonraker URL from the failed XYZ route.")
-            with Moonraker(connection, api_key) as client:
-                status = client.machine_status()
-                if status.state != "ready" or not status.idle:
-                    raise MoonrakerError(
-                        "P1 must be ready and idle before recording recovery."
-                    )
             with _database(write=True) as db:
+                attempt = _unresolved_xyz_route(db)
+                if (
+                    self.active
+                    or attempt is None
+                    or attempt["attempt_id"] != attempt_id
+                ):
+                    raise ValueError(
+                        "The interrupted XYZ test is no longer available to clear."
+                    )
                 db.execute(
                     """UPDATE xyz_route_attempts SET status = 'fault', error = coalesce(error, 'Worker interrupted'),
-                    recovered_by = ?, recovered_at = ? WHERE attempt_id = ?""",
-                    (
-                        operator.strip(),
-                        datetime.now(UTC).isoformat(),
-                        attempt["attempt_id"],
-                    ),
+                    recovered_at = ? WHERE attempt_id = ?""",
+                    (datetime.now(UTC).isoformat(), attempt_id),
                 )
                 db.execute(
                     """INSERT INTO station_versions (configuration, moonraker_url, timeout_s)
@@ -287,7 +296,7 @@ class RouteWorker:
                     AND (firmware_key IS NOT NULL OR xyz_firmware_key IS NOT NULL)"""
                 )
             self.progress = RouteProgress(
-                "Recovery recorded. Revalidate the XYZ route."
+                "Test fault cleared. Revalidate the XYZ route."
             )
 
 

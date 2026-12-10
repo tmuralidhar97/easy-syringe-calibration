@@ -3,7 +3,23 @@
 A Streamlit application for manual and automated gravimetric calibration of the
 P1 stepper-driven syringe. It records stable balance readings, calculates water
 volume, fits calibration curves and exports trial data and coefficients.
-**Automated** opens in simulation mode.
+**Automated** uses the connected P1 and the station settings validated in Station setup.
+
+## Syringe homing
+
+After installing and testing the plunger limit switch, configure its pin under
+`[manual_stepper syringe]` in Klipper and commission a `HOME_SYRINGE` macro.
+The macro receives `REFERENCE` in millimetres. It must home only the syringe,
+using the measured direction, travel limit, speed and acceleration for this
+fixture. Use a switch-seeking move that raises an error if the switch is missed.
+At completion it must hold the motor at the triggered switch and assign the
+trigger position the supplied `REFERENCE` coordinate. Verify the switch
+polarity, bounded motion and macro operation on P1 before enabling it in the app.
+
+After updating Klipper, revalidate the full calibration in **Station setup**.
+Start at the validated travel height. In **Automated**, select **Home syringe
+at start** on a dry stroke or water calibration run. The app checks the switch
+before and after homing and starts the run only after the reference is verified.
 
 ## Setup on Windows
 

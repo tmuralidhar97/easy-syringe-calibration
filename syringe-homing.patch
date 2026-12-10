@@ -1,0 +1,355 @@
+diff --git a/src/moonraker.py b/src/moonraker.py
+--- a/src/moonraker.py
++++ b/src/moonraker.py
+@@ -16,6 +16,7 @@
+ from src.syringe import motor_settings_match
+ 
+ STEPPER = "manual_stepper syringe"
++SYRINGE_HOME_MACRO = "HOME_SYRINGE"
+ HOMING_COMMANDS = {"XYZ": "G28", "X": "G28 X", "Y": "G28 Y"}
+ HOMING_READ_TIMEOUT_S = {"XYZ": 720, "X": 120, "Y": 120}
+ 
+@@ -90,6 +91,7 @@
+     activity: str = "Unknown"
+     capture_blockers: tuple[str, ...] = ()
+     homing_profile: str | None = None
++    syringe_home_configured: bool = False
+ 
+     def verify_capture_frame(self) -> None:
+         if self.capture_blockers:
+@@ -368,6 +370,10 @@
+                     status, sections, "bed_mesh" in available or "bed_mesh" in sections
+                 ),
+                 homing_profile=_homing_profile(sections, config["settings"]),
++                syringe_home_configured=(
++                    bool(sections.get(STEPPER, {}).get("endstop_pin"))
++                    and f"gcode_macro {SYRINGE_HOME_MACRO.lower()}" in sections
++                ),
+             )
+         except (AttributeError, KeyError, TypeError, ValueError) as error:
+             raise MoonrakerError(
+@@ -452,6 +458,27 @@
+         timeout = httpx.Timeout(self.timeout_s, read=travel_time + self.timeout_s)
+         self._move_and_wait(f"G1 {coordinates} F{move.speed * 60:.9f}", timeout=timeout)
+ 
++    def home_syringe(self, before: MachineStatus, reference: float) -> None:
++        verify_syringe_homing_setup(before)
++        before.verify_stationary()
++        if not isfinite(reference):
++            raise ValueError("The syringe controller reference must be finite.")
++        if self._syringe_endstop() not in ("open", "TRIGGERED"):
++            raise MoonrakerError("Moonraker did not report the syringe limit switch.")
++        timeout = httpx.Timeout(self.timeout_s, read=max(self.timeout_s, 120))
++        self._move_and_wait(
++            f"{SYRINGE_HOME_MACRO} REFERENCE={reference:.9f}", timeout=timeout
++        )
++        try:
++            if self._syringe_endstop() != "TRIGGERED":
++                raise MoonrakerError("The syringe limit switch is open after homing.")
++        except MoonrakerError as error:
++            raise UncertainMotion(f"Could not verify syringe homing. {error}") from error
++
++    def _syringe_endstop(self) -> str | None:
++        endstops = self._read_object("/printer/query_endstops/status")
++        return endstops.get(STEPPER, endstops.get("syringe"))
++
+     def move_syringe(
+         self, config: Stations, target: float, *, aspiration: bool
+     ) -> None:
+@@ -540,6 +567,13 @@
+             )
+ 
+ 
++def verify_syringe_homing_setup(status: MachineStatus) -> None:
++    if not status.syringe_home_configured:
++        raise MoonrakerError(
++            "Configure the syringe limit switch and HOME_SYRINGE macro in Klipper first."
++        )
++
++
+ def verify_syringe_position(status: MachineStatus, expected: float) -> None:
+     if status.syringe_position is not None and not isclose(
+         status.syringe_position,
+diff --git a/src/automation.py b/src/automation.py
+--- a/src/automation.py
++++ b/src/automation.py
+@@ -39,6 +39,7 @@
+ class State(StrEnum):
+     IDLE = "IDLE"
+     PREFLIGHT = "PREFLIGHT"
++    HOME_SYRINGE = "HOME_SYRINGE"
+     MEASURE_INITIAL_MASS = "MEASURE_INITIAL_MASS"
+     MOVE_TO_SOURCE = "MOVE_TO_SOURCE"
+     ASPIRATE = "ASPIRATE"
+@@ -72,6 +73,7 @@
+     expected_start: XYZ | None = None
+     simulation_fixture: Stations = SIMULATION_STATIONS
+     api_key: str = field(default="", repr=False)
++    home_syringe: bool = False
+ 
+     @property
+     def stations(self) -> Stations:
+@@ -90,6 +92,8 @@
+             "repeated",
+         ):
+             raise ValueError("Unknown commissioning stage.")
++        if self.home_syringe and self.kind not in ("dry_syringe", *LIVE_WEIGHING_RUNS):
++            raise ValueError("Syringe homing is available for live syringe runs.")
+         if self.kind == "simulation":
+             if self.version is not None or self.session.mode != "simulation":
+                 raise ValueError(
+@@ -100,7 +104,7 @@
+             and self.version.firmware_key
+             and self.authorized
+             and self.fixture_verified
+-            and self.reference_verified
++            and (self.reference_verified or self.home_syringe)
+             and self.session.operator
+             and self.session.mode == "real"
+             and self.session.leakage_validated is not None
+@@ -280,6 +284,20 @@
+         self.telemetry = status.syringe_position is not None
+         self.motor_was_enabled |= status.syringe_enabled is True
+         return status.xyz
++
++    def home_syringe(self, expected_start: XYZ) -> None:
++        status = self._verified_status()
++        if not same_position(status.xyz, expected_start):
++            raise ValueError(
++                "The live start position changed after preview. Inspect and plan again."
++            )
++        if canonical_position(self.config, status.xyz)[2] != self.config.travel_z:
++            raise ValueError(
++                "Place the toolhead at the validated travel height before homing the syringe."
++            )
++        self.client.home_syringe(status, self.config.controller_reference)
++        self.motor_was_enabled = True
++        self._after_motion()
+ 
+     def syringe(self, stroke: SyringeStroke, *, aspiration: bool) -> None:
+         self.verify()
+@@ -542,6 +560,13 @@
+ 
+     def _work(self, motion: Motion, balance: Balance | None) -> None:
+         config = self.request.stations
++        if self.request.home_syringe:
++            with self.condition:
++                if self.stopping:
++                    raise Cancelled("Stopped before syringe homing.")
++            assert isinstance(motion, LiveMotion) and self.request.expected_start is not None
++            self.transition(State.HOME_SYRINGE, message="Finding the syringe reference.")
++            motion.home_syringe(self.request.expected_start)
+         start = motion.verify(reference=True)
+         if self.request.expected_start is not None and not same_position(
+             start, self.request.expected_start
+@@ -654,6 +679,7 @@
+                 request.version,
+                 {
+                     "steps": steps,
++                    "home_syringe": request.home_syringe,
+                     "available_water_g": request.available_water_g,
+                     "stations": asdict(request.stations),
+                     "start_xyz": request.expected_start,
+diff --git a/src/automation_ui.py b/src/automation_ui.py
+--- a/src/automation_ui.py
++++ b/src/automation_ui.py
+@@ -28,6 +28,7 @@
+     Moonraker,
+     MoonrakerError,
+     verify_configuration,
++    verify_syringe_homing_setup,
+     verify_xyz_configuration,
+ )
+ from src.plots import calibration_figure, repeatability_figure, residuals_figure
+@@ -657,12 +658,17 @@
+         st.warning(
+             "Measurements stay experimental until the syringe leak repair is verified."
+         )
+-    reference = st.checkbox(
++    home_syringe = kind not in STATION_TESTS and st.checkbox(
++        "Home syringe at start",
++        key=f"auto_home_syringe_{kind}",
++        help="Uses the syringe limit switch and the HOME_SYRINGE macro in Klipper.",
++    )
++    reference = not home_syringe and st.checkbox(
+         "I checked the syringe reference against Klipper.",
+         key=f"auto_reference_{kind}",
+     )
+     fixture = st.checkbox(
+-        "I checked clearance, water level and load where applicable, and have exclusive control.",
++        "I checked toolhead and syringe clearance, water level and load where applicable, and have exclusive control.",
+         key=f"auto_fixture_{kind}",
+     )
+     armed = st.checkbox("Authorize live motion", key=f"auto_arm_{kind}")
+@@ -686,6 +692,7 @@
+         steps,
+         repetitions,
+         config,
++        home_syringe,
+     )
+ 
+     def read_plan(*, show_status: bool = False):
+@@ -693,6 +700,8 @@
+             raise ValueError("Configure the stations before previewing movement.")
+         status = _status(saved.connection)
+         verify_configuration(config, status)
++        if home_syringe:
++            verify_syringe_homing_setup(status)
+         if saved.firmware_key and status.firmware_key != saved.firmware_key:
+             raise ValueError("Klipper configuration changed. Revalidate stations.")
+         position = status.xyz
+@@ -739,7 +748,7 @@
+         and saved is not None
+         and saved.firmware_key
+         and armed
+-        and reference
++        and (reference or home_syringe)
+         and fixture
+         and operator.strip()
+         and (kind == "wet_trial" or preview_matches)
+@@ -778,6 +787,7 @@
+                     version=saved,
+                     authorized=armed,
+                     reference_verified=reference,
++                    home_syringe=home_syringe,
+                     fixture_verified=fixture,
+                     expected_start=expected_start,
+                 )
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -4,6 +4,22 @@
+ P1 stepper-driven syringe. It records stable balance readings, calculates water
+ volume, fits calibration curves and exports trial data and coefficients.
+ **Automated** uses the connected P1 and the station settings validated in Station setup.
++
++## Syringe homing
++
++After installing and testing the plunger limit switch, configure its pin under
++`[manual_stepper syringe]` in Klipper and commission a `HOME_SYRINGE` macro.
++The macro receives `REFERENCE` in millimetres. It must home only the syringe,
++using the measured direction, travel limit, speed and acceleration for this
++fixture. Use a switch-seeking move that raises an error if the switch is missed.
++At completion it must hold the motor at the triggered switch and assign the
++trigger position the supplied `REFERENCE` coordinate. Verify the switch
++polarity, bounded motion and macro operation on P1 before enabling it in the app.
++
++After updating Klipper, revalidate the full calibration in **Station setup**.
++Start at the validated travel height. In **Automated**, select **Home syringe
++at start** on a dry stroke or water calibration run. The app checks the switch
++before and after homing and starts the run only after the reference is verified.
+ 
+ ## Setup on Windows
+ 
+diff --git a/tests/test_moonraker.py b/tests/test_moonraker.py
+--- a/tests/test_moonraker.py
++++ b/tests/test_moonraker.py
+@@ -9,7 +9,7 @@
+ from streamlit.testing.v1 import AppTest
+ 
+ from src import automation_storage, machine_control, storage, xyz_route
+-from src.automation import LiveMotion
++from src.automation import LiveMotion, Request, Worker
+ from src.automation_storage import StationVersion
+ from src.automation_ui import _status
+ from src.calibration import create_session
+@@ -321,6 +321,99 @@
+     return MockPrinter(printer)
+ 
+ 
++@pytest.mark.parametrize(
++    ("configured", "before_switch", "after_switch", "expected_error"),
++    [
++        (False, "open", "TRIGGERED", "Configure the syringe limit switch"),
++        (True, None, "TRIGGERED", "did not report the syringe limit switch"),
++        (True, "open", "open", "limit switch is open after homing"),
++        (True, "open", "TRIGGERED", None),
++    ],
++)
++def test_syringe_homing_requires_a_configured_and_triggered_limit_switch(
++    printer, configured, before_switch, after_switch, expected_error
++):
++    if configured:
++        printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
++        printer["configfile"]["config"]["gcode_macro home_syringe"] = {}
++    server = MockPrinter(printer)
++
++    def transport(request):
++        if request.url.path == "/printer/query_endstops/status":
++            switch = after_switch if server.scripts else before_switch
++            result = {} if switch is None else {STEPPER: switch}
++            return httpx.Response(200, json={"result": result})
++        return server(request)
++
++    with Moonraker(CONNECTION, transport=httpx.MockTransport(transport)) as client:
++        before = client.machine_status()
++        if expected_error:
++            with pytest.raises(MoonrakerError, match=expected_error):
++                client.home_syringe(before, 3.0)
++        else:
++            client.home_syringe(before, 3.0)
++    if configured and before_switch is not None:
++        assert server.scripts == ["HOME_SYRINGE REFERENCE=3.000000000\nM400"]
++    else:
++        assert not server.scripts
++
++
++@pytest.mark.parametrize("switch_triggers", [False, True])
++def test_dry_syringe_run_homes_before_stroking(printer, tmp_path, monkeypatch, switch_triggers):
++    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
++    printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
++    printer["configfile"]["config"]["gcode_macro home_syringe"] = {}
++    printer[STEPPER]["position"] = -2.0
++    server = MockPrinter(printer)
++
++    def transport(request):
++        if request.url.path == "/printer/query_endstops/status":
++            switch = "TRIGGERED" if server.scripts and switch_triggers else "open"
++            return httpx.Response(200, json={"result": {STEPPER: switch}})
++        response = server(request)
++        if request.url.path == "/printer/gcode/script":
++            script = server.scripts[-1]
++            marker = "REFERENCE=" if script.startswith("HOME_SYRINGE") else "MOVE="
++            printer[STEPPER]["position"] = float(script.split(marker)[1].split()[0])
++        return response
++
++    def mock_client(connection, api_key=""):
++        return Moonraker(connection, api_key, transport=httpx.MockTransport(transport))
++
++    monkeypatch.setattr("src.automation.Moonraker", mock_client)
++    with mock_client(CONNECTION) as client:
++        firmware = client.machine_status().firmware_key
++    automation_storage.save_stations(
++        FIXTURE, CONNECTION, None, firmware_key=firmware, validated_by="Operator"
++    )
++    run = Worker().start(
++        Request(
++            create_session(
++                name="Dry homing", mode="real", operator="Operator",
++                leakage_validated=False, repetitions_per_point=1,
++            ),
++            "dry_syringe",
++            (3200,),
++            0,
++            version=automation_storage.current_stations(),
++            authorized=True,
++            fixture_verified=True,
++            expected_start=(10, 10, 40),
++            home_syringe=True,
++        )
++    )
++    run.thread.join(5)
++    assert not run.thread.is_alive()
++    assert server.scripts[0] == "HOME_SYRINGE REFERENCE=0.000000000\nM400"
++    assert run.snapshot()["state"] == ("COMPLETED" if switch_triggers else "FAULT")
++    if switch_triggers:
++        assert len(server.scripts) == 3
++        assert "MOVE=-1.000000000" in server.scripts[1]
++        assert "MOVE=0.000000000" in server.scripts[2]
++    else:
++        assert len(server.scripts) == 1
++
++
+ def test_unhomed_status_interprets_cleared_mesh_and_inspects_real_override(p1):
+     with Moonraker(CONNECTION, transport=httpx.MockTransport(p1)) as client:
+         status = client.status()
