@@ -38,6 +38,13 @@ def simulation(*, steps=(1600, 3200), repetitions=2, stations=FIXTURE, water=50)
     )
 
 
+def test_simulated_strokes_use_the_session_motor_configuration():
+    request = simulation(steps=(3200,))
+    request = replace(request, session=replace(request.session, microsteps=32))
+    (stroke,) = request.validate()
+    assert stroke.displacement == pytest.approx(0.5)
+
+
 def live(kind, revision, *, steps=(3200,), leakage=False, **settings):
     return Request(
         create_session(
@@ -393,7 +400,11 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
         firmware_key="config",
         process_id=1,
         eventtime=1.0,
-        syringe_settings={"microsteps": 16, "rotation_distance": 1.0},
+        syringe_settings={
+            "microsteps": 16,
+            "rotation_distance": 1.0,
+            "full_steps_per_rotation": 200,
+        },
         printer_settings={"max_velocity": 100, "max_z_velocity": 10},
     )
     visits = []
