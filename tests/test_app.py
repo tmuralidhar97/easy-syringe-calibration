@@ -12,8 +12,48 @@ from src.calibration import create_measurement_record, create_session
 from src.hardware_access import HardwareLease, ManualKernBalance
 from src.moonraker import Connection
 from src.stations import SIMULATION_STATIONS
+from src.syringe import MotorConfiguration
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def mock_motor_configuration(monkeypatch, configuration):
+    save_stations(SIMULATION_STATIONS, Connection("http://mock-p1:7125"), None)
+    monkeypatch.setattr(
+        "src.moonraker.Moonraker.syringe_motor_configuration",
+        lambda client: configuration[0],
+    )
+
+
+def test_real_session_stores_the_live_motor_configuration(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    mock_motor_configuration(monkeypatch, [MotorConfiguration(400, 32, 2.0)])
+    app = AppTest.from_file(str(APP_PATH)).run()
+    app.button(key="refresh_motor_configuration").click().run()
+    assert not app.exception
+    assert any(
+        "12,800 microsteps/revolution" in caption.value for caption in app.caption
+    )
+    assert not any(
+        widget.key == "new_session_microsteps" for widget in app.number_input
+    )
+    next(
+        button for button in app.button if button.label == "Create session"
+    ).click().run()
+    assert not app.exception
+    (session,) = storage.list_sessions()
+    assert MotorConfiguration.from_session(session) == MotorConfiguration(400, 32, 2.0)
+
+
+def test_real_session_requires_motor_configuration(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    app = AppTest.from_file(str(APP_PATH)).run()
+    next(
+        button for button in app.button if button.label == "Create session"
+    ).click().run()
+    assert not app.exception
+    assert not storage.list_sessions()
+    assert any("Save the Moonraker connection" in error.value for error in app.error)
 
 
 def test_real_balance_connection_can_be_reused_after_browser_reload(
@@ -21,6 +61,8 @@ def test_real_balance_connection_can_be_reused_after_browser_reload(
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     monkeypatch.setattr("src.hardware_access.manual_kern_balance", ManualKernBalance())
+    motor = [MotorConfiguration(200, 16, 1.0)]
+    mock_motor_configuration(monkeypatch, motor)
     storage.create_session(create_session(name="Manual KERN", mode="real"))
     opened = []
 
@@ -61,6 +103,14 @@ def test_real_balance_connection_can_be_reused_after_browser_reload(
     assert not reopened.exception
     assert any("12.3456 g" in line.value for line in reopened.markdown)
     assert len(opened) == 1
+    motor[0] = MotorConfiguration(200, 32, 1.0)
+    app.button(key="capture_final").click().run()
+    assert app.button(key="save_measurement").disabled
+    assert any("differs from this session" in warning.value for warning in app.warning)
+    motor[0] = MotorConfiguration(200, 16, 1.0)
+    app.button(key="refresh_motor_configuration").click().run()
+    assert not app.button(key="capture_initial").disabled
+    assert app.button(key="capture_final").disabled
     reopened.button(key="disconnect_balance").click().run()
     assert not opened[0].is_open
     reopened.button(key="connect_balance").click().run()
@@ -129,7 +179,6 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
     }
     for field, value in values.items():
         app.number_input(key=f"station_new_{field}").set_value(value)
-    app.text_input(key="station_new_operator").set_value("Fixture operator")
     app.button(key="stations_save").click().run()
     assert not app.exception
     assert any(
@@ -148,7 +197,9 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
         assert reopened.number_input(key=f"station_1_{field}").value == value
     assert reopened.number_input(key="station_1_syringe_reference").value is None
     assert reopened.number_input(key="station_1_max_load_g").value is None
-    assert reopened.text_input(key="station_1_operator").value == "Fixture operator"
+    assert not any(
+        field.label == "Validating operator" for field in reopened.text_input
+    )
     reopened.number_input(key="station_1_aspiration_speed").set_value(-1.0)
     reopened.button(key="stations_validate").click().run()
     assert not reopened.exception
@@ -205,6 +256,7 @@ def test_station_display_formats_do_not_round_saved_settings(tmp_path, monkeypat
 
 def test_app_renders_and_creates_session(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    mock_motor_configuration(monkeypatch, [MotorConfiguration(200, 16, 1.0)])
 
     app = AppTest.from_file(str(APP_PATH)).run()
 
@@ -254,9 +306,7 @@ def test_app_analysis_saves_model_with_calibration_metadata(tmp_path, monkeypatc
     assert table.value["Calculated volume (mL)"].iloc[-1] == record.calculated_volume_ml
 
 
-def test_saved_simulated_trial_is_read_only_and_visible_in_history(
-    tmp_path, monkeypatch
-):
+def test_saved_simulated_trial_is_visible_in_history(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     session = create_session(name="Simulated manual trial", mode="simulation")
     storage.create_session(session)
@@ -272,9 +322,8 @@ def test_saved_simulated_trial_is_read_only_and_visible_in_history(
     storage.append_record(session.session_id, record)
     app = AppTest.from_file(str(APP_PATH)).run()
     assert not app.exception
-    assert not any(widget.key == "new_session_mode" for widget in app.selectbox)
     assert not any(widget.key == "simulated_mass_g" for widget in app.number_input)
-    assert not any(button.key == "connect_balance" for button in app.button)
+    assert app.button(key="connect_balance")
     assert app.button(key="capture_initial").disabled
     assert app.button(key="save_measurement").disabled
 
@@ -286,6 +335,32 @@ def test_saved_simulated_trial_is_read_only_and_visible_in_history(
     assert any("No production model" in info.value for info in reopened.caption)
     (saved,) = storage.load_records(session.session_id)
     assert saved["simulated"] is True
+
+
+def test_simulation_uses_custom_motor_settings_without_moonraker(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Simulation must not call Moonraker")
+
+    monkeypatch.setattr(
+        "src.moonraker.Moonraker.syringe_motor_configuration", unexpected
+    )
+    app = AppTest.from_file(str(APP_PATH)).run()
+    app.selectbox(key="new_session_mode").select("simulation").run()
+    app.number_input(key="new_session_microsteps").set_value(32)
+    next(
+        button for button in app.button if button.label == "Create session"
+    ).click().run()
+    assert not app.exception
+    (session,) = storage.list_sessions()
+    assert session.mode == "simulation"
+    assert session.microsteps == 32
+    app.button(key="connect_balance").click().run()
+    app.number_input(key="simulated_mass_g").set_value(25.0).run()
+    app.button(key="capture_initial").click().run()
+    assert not app.exception
+    assert not app.button(key="capture_final").disabled
 
 
 def test_history_reopens_saved_fit_and_compares_compatible_sessions(

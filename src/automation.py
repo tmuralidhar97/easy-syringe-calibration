@@ -14,7 +14,7 @@ from typing import Protocol
 from src import automation_storage as repository
 from src.balance import Balance, KernBalance, MassMeasurement, SimulatedBalance
 from src.calibration import CalibrationSession, create_measurement_record
-from src.config import BALANCE, SYRINGE
+from src.config import BALANCE
 from src.hardware_access import HardwareLease
 from src.moonraker import (
     MachineStatus,
@@ -28,7 +28,12 @@ from src.moonraker import (
 )
 from src.safety import Move, plan_station, retract, same_position, validate_move
 from src.stations import SIMULATION_STATIONS, XYZ, Stations, XYZRoute
-from src.syringe import SyringeStroke, stroke_for
+from src.syringe import (
+    P1_MOTOR_CONFIGURATION,
+    MotorConfiguration,
+    SyringeStroke,
+    stroke_for,
+)
 from src.volume import mass_to_volume_ml
 
 logger = logging.getLogger(__name__)
@@ -114,11 +119,8 @@ class Request:
                 "Live work requires validated stations, supervision, verified reference and fixture checks."
             )
         self.stations.validate()
-        if (
-            self.session.full_steps_per_rotation != SYRINGE.full_steps_per_rotation
-            or self.session.microsteps != SYRINGE.microsteps
-            or self.session.rotation_distance_mm != SYRINGE.rotation_distance_mm
-        ):
+        motor = MotorConfiguration.from_session(self.session)
+        if self.kind != "simulation" and motor != P1_MOTOR_CONFIGURATION:
             raise ValueError("This worker requires the configured P1 motor conversion.")
         if self.kind in STATION_TESTS:
             return ()
@@ -130,7 +132,9 @@ class Request:
             raise ValueError(
                 "This commissioning stage uses one stroke and one repetition."
             )
-        strokes = tuple(stroke_for(self.stations, steps) for steps in self.steps)
+        strokes = tuple(
+            stroke_for(self.stations, steps, motor=motor) for steps in self.steps
+        )
         if self.kind != "dry_syringe":
             required = sum(stroke.displacement for stroke in strokes) * (
                 self.session.repetitions_per_point * self.stations.max_water_g_per_mm
@@ -564,8 +568,13 @@ class Run:
             with self.condition:
                 if self.stopping:
                     raise Cancelled("Stopped before syringe homing.")
-            assert isinstance(motion, LiveMotion) and self.request.expected_start is not None
-            self.transition(State.HOME_SYRINGE, message="Finding the syringe reference.")
+            assert (
+                isinstance(motion, LiveMotion)
+                and self.request.expected_start is not None
+            )
+            self.transition(
+                State.HOME_SYRINGE, message="Finding the syringe reference."
+            )
             motion.home_syringe(self.request.expected_start)
         start = motion.verify(reference=True)
         if self.request.expected_start is not None and not same_position(

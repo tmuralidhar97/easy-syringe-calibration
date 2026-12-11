@@ -13,7 +13,7 @@ import httpx
 
 from src.safety import Move, same_position, validate_move
 from src.stations import XYZ, Stations, XYZRoute
-from src.syringe import motor_settings_match
+from src.syringe import P1_MOTOR_CONFIGURATION, MotorConfiguration
 
 STEPPER = "manual_stepper syringe"
 SYRINGE_HOME_MACRO = "HOME_SYRINGE"
@@ -255,6 +255,33 @@ class Moonraker:
     def readiness(self) -> dict:
         return self._read_object("/printer/info")
 
+    def syringe_motor_configuration(self) -> MotorConfiguration:
+        try:
+            info = self.readiness()
+            if info.get("state") != "ready":
+                raise MoonrakerError(
+                    f"Klipper is {info.get('state', 'unavailable')}. Check the printer and refresh configuration."
+                )
+            result = self._read_object("/printer/objects/query?configfile=settings")
+        except MoonrakerError as error:
+            if isinstance(error.__cause__, httpx.TimeoutException):
+                raise MoonrakerError(
+                    "Moonraker timed out. Check the printer connection or increase Request timeout in Station setup."
+                ) from error.__cause__
+            if isinstance(error.__cause__, httpx.TransportError):
+                raise MoonrakerError(
+                    "Moonraker is unreachable. Check the printer and the URL in Station setup."
+                ) from error.__cause__
+            raise
+        try:
+            settings = result["status"]["configfile"]["settings"]
+            motor = settings.get(STEPPER, {})
+        except (KeyError, TypeError, AttributeError) as error:
+            raise MoonrakerError(
+                "Moonraker did not return Klipper's effective configuration."
+            ) from error
+        return MotorConfiguration.from_klipper(motor)
+
     def status(self) -> MachineStatus:
         result = self.machine_status()
         result.verify_capture_frame()
@@ -473,7 +500,9 @@ class Moonraker:
             if self._syringe_endstop() != "TRIGGERED":
                 raise MoonrakerError("The syringe limit switch is open after homing.")
         except MoonrakerError as error:
-            raise UncertainMotion(f"Could not verify syringe homing. {error}") from error
+            raise UncertainMotion(
+                f"Could not verify syringe homing. {error}"
+            ) from error
 
     def _syringe_endstop(self) -> str | None:
         endstops = self._read_object("/printer/query_endstops/status")
@@ -543,9 +572,13 @@ def verify_xyz_configuration(
         raise MoonrakerError("Configured XYZ speeds exceed Klipper limits.")
 
 
-def verify_configuration(config: Stations, status: MachineStatus) -> None:
+def verify_configuration(config: Stations, status: MachineStatus) -> MotorConfiguration:
     verify_xyz_configuration(config, status)
-    if not motor_settings_match(status.syringe_settings):
+    try:
+        motor = MotorConfiguration.from_klipper(status.syringe_settings)
+    except ValueError as error:
+        raise MoonrakerError(str(error)) from error
+    if motor != P1_MOTOR_CONFIGURATION:
         raise MoonrakerError(
             "Klipper syringe settings differ from the calibrated motor configuration."
         )
@@ -565,6 +598,7 @@ def verify_configuration(config: Stations, status: MachineStatus) -> None:
             raise MoonrakerError(
                 "Validated syringe envelope exceeds current Klipper limits."
             )
+    return motor
 
 
 def verify_syringe_homing_setup(status: MachineStatus) -> None:

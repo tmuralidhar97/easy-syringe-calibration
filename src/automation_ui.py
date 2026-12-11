@@ -102,7 +102,7 @@ def _status_caption(status: MachineStatus) -> None:
 
 
 def render_stations() -> None:
-    st.header("Station setup", anchor=False, divider="violet")
+    st.header("Station setup", anchor=False, divider="blue")
     saved = repository.current_stations()
     suffix = f"station_{saved.version if saved else 'new'}"
     cfg = saved.draft.data if saved else {}
@@ -112,13 +112,9 @@ def render_stations() -> None:
         or (worker.active and worker.current.request.kind != "simulation")
     )
     if saved and saved.firmware_key:
-        st.caption(
-            f"Revision {saved.version} · Calibration validated by {saved.validated_by}"
-        )
+        st.caption(f"Revision {saved.version} · Calibration validated")
     elif saved and saved.xyz_firmware_key:
-        st.caption(
-            f"Revision {saved.version} · XYZ route validated by {saved.xyz_validated_by}"
-        )
+        st.caption(f"Revision {saved.version} · XYZ route validated")
     elif saved:
         st.caption(f"Revision {saved.version} · Draft · Live calibration disabled")
     else:
@@ -218,12 +214,6 @@ def render_stations() -> None:
             disabled=blocked,
             help="Record toolhead clearance at travel height and at both stations.",
         )
-    supervisor = st.text_input(
-        "Validating operator",
-        value=saved.operator if saved else "",
-        key=f"{suffix}_operator",
-        disabled=blocked,
-    )
     xyz_checked = st.checkbox(
         "I physically verified the XYZ path and toolhead clearance at both stations.",
         key=f"{suffix}_xyz_checked",
@@ -265,8 +255,6 @@ def render_stations() -> None:
                     connection.validate()
                 except ValueError as error:
                     issues.append(str(error))
-                if not supervisor.strip():
-                    issues.append("Enter the operator validating the fixture.")
                 if not (xyz_checked if validate_xyz else checked):
                     issues.append(
                         "Confirm that you verified the fixture and safety limits."
@@ -287,7 +275,7 @@ def render_stations() -> None:
                     )
                     options = {
                         "xyz_firmware_key": status.firmware_key,
-                        "xyz_validated_by": supervisor.strip(),
+                        "xyz_validated_by": "Station setup",
                     }
                 else:
                     candidate = draft.for_motion()
@@ -295,13 +283,13 @@ def render_stations() -> None:
                     preview(candidate, status.xyz)
                     options = {
                         "firmware_key": status.firmware_key,
-                        "validated_by": supervisor.strip(),
+                        "validated_by": "Station setup",
                     }
             revision = repository.save_stations(
                 draft,
                 connection,
                 saved.version if saved else None,
-                operator=supervisor,
+                operator=saved.operator if saved else "",
                 **options,
             )
         except UI_ERRORS as error:
@@ -367,12 +355,7 @@ def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> N
         f"With P1 parked after homing, check the straight path at its current height "
         f"to X{config.source.x:.2f}, Y{config.source.y:.2f} above the water source."
     )
-    operator = st.text_input(
-        "Operator",
-        value=saved.xyz_validated_by or saved.validated_by or saved.operator,
-        key=f"xyz_home_operator_{saved.version}",
-        disabled=blocked,
-    )
+    validated_by = saved.xyz_validated_by or saved.validated_by
     cleared = st.checkbox(
         "P1 is at its post-homing position and I verified this path is clear.",
         key=f"xyz_home_clear_{saved.version}",
@@ -381,7 +364,7 @@ def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> N
     if st.button(
         "Save home start",
         key="xyz_save_home",
-        disabled=blocked or not (cleared and operator.strip()),
+        disabled=blocked or not cleared,
     ):
         try:
             status = _status(saved.connection)
@@ -390,7 +373,7 @@ def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> N
                 saved,
                 stations=draft,
                 xyz_firmware_key=firmware,
-                xyz_validated_by=operator.strip(),
+                xyz_validated_by=validated_by,
             )
             preview_xyz_route(candidate, status)
             repository.save_stations(
@@ -401,7 +384,7 @@ def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> N
                 firmware_key=saved.firmware_key,
                 validated_by=saved.validated_by,
                 xyz_firmware_key=firmware,
-                xyz_validated_by=operator.strip(),
+                xyz_validated_by=validated_by,
             )
         except UI_ERRORS as error:
             st.error(str(error))
@@ -527,7 +510,7 @@ def _render_xyz_progress(was_active: bool) -> None:
 
 
 def render_automation() -> None:
-    st.header("Automated runs", anchor=False, divider="violet")
+    st.header("Automated runs", anchor=False, divider="blue")
     saved = repository.current_stations()
     kind = st.selectbox(
         "Run type", tuple(KINDS), format_func=KINDS.get, key="auto_kind"
@@ -699,7 +682,7 @@ def render_automation() -> None:
         if saved is None or config is None:
             raise ValueError("Configure the stations before previewing movement.")
         status = _status(saved.connection)
-        verify_configuration(config, status)
+        motor = verify_configuration(config, status)
         if home_syringe:
             verify_syringe_homing_setup(status)
         if saved.firmware_key and status.firmware_key != saved.firmware_key:
@@ -721,7 +704,7 @@ def render_automation() -> None:
             paths = preview(config, position)
         for step in steps:
             stroke_for(config, step)
-        return position, paths
+        return position, paths, motor
 
     shown = st.session_state.get("auto_preview")
     if st.button(
@@ -732,7 +715,7 @@ def render_automation() -> None:
         st.session_state.pop("auto_preview", None)
         shown = None
         try:
-            position, paths = read_plan(show_status=True)
+            position, paths, _ = read_plan(show_status=True)
             shown = st.session_state["auto_preview"] = (signature, position, paths)
         except UI_ERRORS as error:
             st.error(str(error))
@@ -763,10 +746,11 @@ def render_automation() -> None:
         disabled=not eligible,
     ):
         try:
+            current_position, _, motor = read_plan()
             if preview_matches:
                 expected_start = shown[1]
             else:
-                expected_start, _ = read_plan()
+                expected_start = current_position
             session = create_session(
                 name=f"Automated calibration · {KINDS[kind]}",
                 operator=operator,
@@ -777,6 +761,7 @@ def render_automation() -> None:
                 stability_tolerance_mg=tolerance,
                 measurement_timeout_s=timeout,
                 leakage_validated=leakage,
+                **asdict(motor),
             )
             worker.start(
                 Request(

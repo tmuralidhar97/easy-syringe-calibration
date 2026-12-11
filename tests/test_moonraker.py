@@ -55,7 +55,11 @@ def printer():
         "configfile": {
             "config": {},
             "settings": {
-                STEPPER: {"rotation_distance": 1, "microsteps": 16},
+                STEPPER: {
+                    "rotation_distance": 1,
+                    "microsteps": 16,
+                    "full_steps_per_rotation": 200,
+                },
                 "printer": {"max_velocity": 100, "max_z_velocity": 10},
             },
         },
@@ -97,6 +101,79 @@ class MockPrinter:
 
 
 CONNECTION = Connection("http://mock-p1:7125")
+
+
+def test_syringe_motor_configuration_is_read_only_without_homing(printer):
+    printer["toolhead"]["homed_axes"] = ""
+    server = MockPrinter(printer)
+    with Moonraker(CONNECTION, transport=httpx.MockTransport(server)) as client:
+        motor = client.syringe_motor_configuration()
+    assert motor.microsteps_per_revolution == 3200
+    assert motor.displacement_per_microstep == pytest.approx(0.0003125)
+    assert [request.method for request in server.requests] == ["GET", "GET"]
+    assert server.requests[-1].url.params["configfile"] == "settings"
+    assert not server.scripts
+    motor.require_session_match(create_session(name="Existing session"))
+    with pytest.raises(ValueError, match="differs from this session"):
+        motor.require_session_match(create_session(name="Other motor", microsteps=32))
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (None, "missing"),
+        ({"microsteps": 16}, "invalid"),
+        (
+            {
+                "microsteps": 16.5,
+                "rotation_distance": 1,
+                "full_steps_per_rotation": 200,
+            },
+            "invalid",
+        ),
+        ({"gear_ratio": [[2, 1]]}, "gear ratio"),
+    ],
+)
+def test_syringe_motor_configuration_rejects_bad_settings(printer, settings, message):
+    sections = printer["configfile"]["settings"]
+    if settings is None:
+        del sections[STEPPER]
+    else:
+        sections[STEPPER] = settings
+    with (
+        Moonraker(
+            CONNECTION, transport=httpx.MockTransport(MockPrinter(printer))
+        ) as client,
+        pytest.raises(ValueError, match=message),
+    ):
+        client.syringe_motor_configuration()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [(httpx.ConnectError, "unreachable"), (httpx.ReadTimeout, "timed out")],
+)
+def test_syringe_motor_configuration_helps_diagnose_connection_failure(
+    failure, message
+):
+    def transport(request):
+        raise failure("mock failure", request=request)
+
+    with (
+        Moonraker(CONNECTION, transport=httpx.MockTransport(transport)) as client,
+        pytest.raises(MoonrakerError, match=message),
+    ):
+        client.syringe_motor_configuration()
+
+
+def test_syringe_motor_configuration_requires_klipper_ready(printer):
+    server = MockPrinter(printer)
+    server.info["state"] = "shutdown"
+    with (
+        Moonraker(CONNECTION, transport=httpx.MockTransport(server)) as client,
+        pytest.raises(MoonrakerError, match="Klipper is shutdown"),
+    ):
+        client.syringe_motor_configuration()
 
 
 @pytest.mark.parametrize(
@@ -222,7 +299,9 @@ def test_xyz_route_uses_only_validated_xyz_motion(
                 control.thread.join(5)
                 assert not control.active
                 assert control.progress.state == "At the collection point"
-                assert printer["toolhead"]["position"][:3] == pytest.approx((10, 10, 20))
+                assert printer["toolhead"]["position"][:3] == pytest.approx(
+                    (10, 10, 20)
+                )
                 app.run()
                 assert app.button(key="xyz_weigh").disabled
                 app.checkbox(key=f"xyz_arm_{revision}_1").set_value(True).run()
@@ -359,7 +438,9 @@ def test_syringe_homing_requires_a_configured_and_triggered_limit_switch(
 
 
 @pytest.mark.parametrize("switch_triggers", [False, True])
-def test_dry_syringe_run_homes_before_stroking(printer, tmp_path, monkeypatch, switch_triggers):
+def test_dry_syringe_run_homes_before_stroking(
+    printer, tmp_path, monkeypatch, switch_triggers
+):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
     printer["configfile"]["config"]["gcode_macro home_syringe"] = {}
@@ -389,8 +470,11 @@ def test_dry_syringe_run_homes_before_stroking(printer, tmp_path, monkeypatch, s
     run = Worker().start(
         Request(
             create_session(
-                name="Dry homing", mode="real", operator="Operator",
-                leakage_validated=False, repetitions_per_point=1,
+                name="Dry homing",
+                mode="real",
+                operator="Operator",
+                leakage_validated=False,
+                repetitions_per_point=1,
             ),
             "dry_syringe",
             (3200,),
@@ -661,7 +745,8 @@ def test_home_all_sends_one_g28_after_clear_path_confirmation(
     app.run()
     assert app.button(key="machine_home_xyz").disabled
     assert any(
-        caption.value == "X 10.00 mm · Y 10.00 mm · Z 40.00 mm" for caption in app.caption
+        caption.value == "X 10.00 mm · Y 10.00 mm · Z 40.00 mm"
+        for caption in app.caption
     )
 
 
