@@ -54,6 +54,33 @@ def test_session_and_measurements_round_trip_sqlite(tmp_path, monkeypatch):
     assert not list(tmp_path.rglob("*.csv"))
 
 
+def test_v4_homing_migration_preserves_outstanding_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    with closing(sqlite3.connect(tmp_path / "calibration.db")) as db, db:
+        for statement in (
+            *storage._SCHEMA,
+            *storage._AUTOMATION_SCHEMA,
+            storage._HOMING_SCHEMA.replace(", 'syringe'", ""),
+            *storage._XYZ_ROUTE_SCHEMA,
+        ):
+            db.execute(statement)
+        db.execute(
+            """INSERT INTO homing_attempts
+            (attempt_id, moonraker_url, firmware_key, operator, axes, started_at, status, error)
+            VALUES (5, 'http://mock-p1:7125', 'fixture', 'Operator', 'X', '2026-12-01',
+                    'fault', 'Interrupted XYZ move')"""
+        )
+        db.execute("PRAGMA user_version = 4")
+    with storage._database(write=True) as db:
+        attempt = storage._unresolved_homing(db)
+        assert (attempt["attempt_id"], attempt["axes"], attempt["error"]) == (
+            5,
+            "X",
+            "Interrupted XYZ move",
+        )
+        db.execute("UPDATE homing_attempts SET axes = 'syringe' WHERE attempt_id = 5")
+
+
 def test_exclusion_requires_reason_and_keeps_measurement(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     session = create_session(name="exclusion test")

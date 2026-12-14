@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from src.calibration import CalibrationRecord, CalibrationSession
-from src.moonraker import Connection
+from src.moonraker import Connection, verify_preparation_limits
 from src.stations import XYZ, StationDraft, Stations, XYZRoute
 from src.storage import (
     _database,
@@ -35,6 +35,9 @@ class StationVersion:
     xyz_firmware_key: str | None = None
     xyz_validated_by: str | None = None
     post_homing_xyz: XYZ | None = None
+    loaded_syringe_validated: bool = False
+    syringe_preparation_validated: bool = False
+    syringe_preparation_firmware_key: str | None = None
 
     @property
     def draft(self) -> StationDraft:
@@ -68,6 +71,19 @@ def _station_version(row) -> StationVersion | None:
         return None
     configuration = json.loads(row["configuration"])
     operator = configuration.pop("operator", row["validated_by"] or "")
+    loaded_syringe_validated = (
+        configuration.pop("loaded_syringe_validated", False) is True
+    )
+    syringe_preparation_validated = (
+        configuration.pop("syringe_preparation_validated", False) is True
+    )
+    preparation_key = configuration.pop("syringe_preparation_firmware_key", None)
+    if (
+        preparation_key is None
+        and syringe_preparation_validated
+        and loaded_syringe_validated
+    ):
+        preparation_key = row["firmware_key"]
     return StationVersion(
         row["version"],
         Stations.from_dict(configuration)
@@ -80,6 +96,9 @@ def _station_version(row) -> StationVersion | None:
         row["xyz_firmware_key"],
         row["xyz_validated_by"],
         StationDraft(configuration).post_homing_xyz if row["firmware_key"] else None,
+        loaded_syringe_validated,
+        bool(preparation_key),
+        preparation_key,
     )
 
 
@@ -102,8 +121,23 @@ def save_stations(
     operator: str = "",
     xyz_firmware_key: str | None = None,
     xyz_validated_by: str | None = None,
+    loaded_syringe_validated: bool = False,
+    syringe_preparation_validated: bool = False,
+    syringe_preparation_firmware_key: str | None = None,
 ) -> int:
     draft = config if isinstance(config, StationDraft) else StationDraft(asdict(config))
+    if loaded_syringe_validated and not firmware_key:
+        raise ValueError(
+            "Validate the full station configuration and firmware with the loaded syringe."
+        )
+    if syringe_preparation_firmware_key:
+        verify_preparation_limits(draft.for_syringe_preparation())
+        connection.validate()
+        syringe_preparation_validated = True
+    elif syringe_preparation_validated and not loaded_syringe_validated:
+        raise ValueError(
+            "Validate the loaded syringe limits before enabling preparation."
+        )
     if bool(firmware_key) != bool(validated_by and validated_by.strip()):
         raise ValueError(
             "Station validation requires a firmware snapshot and an operator."
@@ -117,20 +151,26 @@ def save_stations(
         draft.for_xyz()
         connection.validate()
     configuration = json.dumps(
-        {**draft.data, "operator": operator or validated_by or ""}, allow_nan=False
+        {
+            **draft.data,
+            "operator": operator or validated_by or "",
+            "loaded_syringe_validated": loaded_syringe_validated,
+            "syringe_preparation_validated": syringe_preparation_validated,
+            "syringe_preparation_firmware_key": syringe_preparation_firmware_key,
+        },
+        allow_nan=False,
     )
     with _database(write=True) as db:
+        validation = (
+            firmware_key or xyz_firmware_key or syringe_preparation_firmware_key
+        )
         homing = _unresolved_homing(db)
-        if homing and (
-            homing["status"] == "running" or firmware_key or xyz_firmware_key
-        ):
+        if homing and (homing["status"] == "running" or validation):
             raise ValueError(
                 "Finish or recover homing before changing the active station revision."
             )
         attempt = _unresolved_xyz_route(db)
-        if attempt and (
-            attempt["status"] == "running" or firmware_key or xyz_firmware_key
-        ):
+        if attempt and (attempt["status"] == "running" or validation):
             raise ValueError(
                 "Finish or recover the XYZ route test before validating or editing stations."
             )
@@ -145,10 +185,13 @@ def save_stations(
             raise ValueError(
                 "Station configuration changed. Reload the current revision."
             )
-        if (firmware_key or xyz_firmware_key) and db.execute(
-            """SELECT 1 FROM automation_runs WHERE kind <> 'simulation'
+        if (
+            validation
+            and db.execute(
+                """SELECT 1 FROM automation_runs WHERE kind <> 'simulation'
             AND status = 'fault' AND recovered_at IS NULL"""
-        ).fetchone():
+            ).fetchone()
+        ):
             raise ValueError("Recover the machine fault before validating stations.")
         return db.execute(
             """INSERT INTO station_versions
@@ -215,6 +258,13 @@ def create_run(
             ):
                 raise ValueError(
                     "Live motion requires the current validated station revision."
+                )
+            if (
+                kind in ("dry_syringe", "wet_trial", "repeated")
+                and not station_version.loaded_syringe_validated
+            ):
+                raise ValueError(
+                    "Validate the loaded syringe stroke and dispensing reference in Station setup."
                 )
             if kind in ("wet_trial", "repeated"):
                 evidence = {

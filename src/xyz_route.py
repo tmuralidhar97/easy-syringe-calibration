@@ -16,16 +16,17 @@ from src.moonraker import (
     MachineStatus,
     Moonraker,
     MoonrakerError,
+    invalidate_syringe_position,
     verify_xyz_configuration,
 )
 from src.safety import Move, plan_station, retract, same_position, validate_move
-from src.stations import XYZ, XYZRoute
+from src.stations import XYZ, Station, XYZRoute
 from src.storage import _database, _unresolved_homing, _unresolved_xyz_route
 from src.ui_format import format_xyz
 
 logger = logging.getLogger(__name__)
 
-ENTRY_PHASE = "Travel from post-homing position"
+ENTRY_PHASE = "Moving to station clearance"
 Destination = Literal["source", "balance"]
 
 
@@ -62,9 +63,9 @@ def home_entry_plan(route: XYZRoute, home: XYZ) -> tuple[XYZRoute, tuple[Move, .
 
 
 def _route_plan(
-    version: StationVersion, start: XYZ, destination: Destination | None = None
+    version: StationVersion, start: XYZ
 ) -> tuple[XYZRoute | None, dict[str, tuple[Move, ...]]]:
-    route, _ = version.validated_xyz()
+    route = version.draft.for_xyz()
     home = version.draft.post_homing_xyz if version.xyz_firmware_key else None
     entry = None
     paths = {}
@@ -77,31 +78,110 @@ def _route_plan(
         route.check_xyz(position)
     except ValueError as error:
         raise ValueError(
-            f"P1 is at XYZ {format_xyz(start)} mm, outside the validated station route. "
-            "Use Set home start to save its post-homing position, or start inside the validated station route."
+            f"P1 is at XYZ {format_xyz(start)} mm, outside the saved station envelope. "
+            "Start inside the envelope at safe travel Z."
         ) from error
-    if destination is None:
-        return entry, {**paths, **preview(route, position)}
+    return entry, {**paths, **preview(route, position)}
+
+
+def _destination_plan(
+    route: XYZRoute, status: MachineStatus, destination: Destination
+) -> tuple[XYZRoute | None, XYZ, dict[str, tuple[Move, ...]]]:
     station, phase = {
         "source": (route.source, "Moving to collection point"),
         "balance": (route.balance, "Moving to weighing point"),
     }[destination]
-    paths[phase] = (
-        () if position == station.work else plan_station(route, position, station)
+    position = canonical_position(route, status.xyz)
+    if position in (
+        route.source.work,
+        route.source.approach,
+        route.balance.work,
+        route.balance.approach,
+    ):
+        return None, position, {phase: plan_station(route, position, station)}
+
+    start_x, start_y, start_z = position
+    clearance_z = route.travel_z
+    needs_lift = route.upward_z_sign * (start_z - clearance_z) < 0
+    transit_z = clearance_z if needs_lift else start_z
+    entry = replace(
+        route,
+        minimum=status.min_xyz,
+        maximum=status.max_xyz,
+        travel_z=transit_z,
     )
-    return entry, paths
+    if needs_lift:
+        # Model only the initial vertical lift at the observed XY location.
+        starting_point = Station(start_x, start_y, transit_z, start_z)
+        other_station = (
+            route.balance
+            if (start_x, start_y) != route.balance.work[:2]
+            else route.source
+        )
+        entry = replace(entry, source=starting_point, balance=other_station)
+    else:
+        # At either station, the first descent ends at the saved clearance.
+        entry = replace(
+            entry,
+            source=replace(route.source, approach_z=clearance_z),
+            balance=replace(route.balance, approach_z=clearance_z),
+        )
+    try:
+        entry.check_xyz(position)
+    except ValueError as error:
+        raise ValueError(
+            f"P1 is at XYZ {format_xyz(position)} mm, outside Klipper's travel limits."
+        ) from error
+    at_transit_height = (start_x, start_y, transit_z)
+    above_station = (station.x, station.y, transit_z)
+    at_station_clearance = (station.x, station.y, clearance_z)
+    moves = tuple(
+        Move(start, end, speed)
+        for start, end, speed in (
+            (position, at_transit_height, route.z_speed),
+            (at_transit_height, above_station, route.xy_speed),
+            (above_station, at_station_clearance, route.z_speed),
+        )
+        if start != end
+    )
+    for move in moves:
+        validate_move(entry, move)
+    return (
+        entry,
+        position,
+        {
+            ENTRY_PHASE: moves,
+            phase: plan_station(route, at_station_clearance, station),
+        },
+    )
+
+
+def _plan_from_status(
+    version: StationVersion, status: MachineStatus, destination: Destination | None
+) -> tuple[XYZRoute, XYZRoute | None, XYZ, dict[str, tuple[Move, ...]]]:
+    route = version.draft.for_xyz()
+    verify_xyz_configuration(route, status, require_position_in_envelope=False)
+    if destination is not None:
+        entry, position, paths = _destination_plan(route, status, destination)
+    else:
+        entry, paths = _route_plan(version, status.xyz)
+        if entry is not None and status.firmware_key != version.xyz_firmware_key:
+            raise MoonrakerError(
+                "Klipper configuration changed. Start inside the station envelope at safe travel Z."
+            )
+        home = version.draft.post_homing_xyz if entry is not None else None
+        position = home if home is not None else canonical_position(route, status.xyz)
+    if entry is not None:
+        verify_xyz_configuration(entry, status, require_position_in_envelope=False)
+    return route, entry, position, paths
 
 
 def preview_xyz_route(
-    version: StationVersion, status: MachineStatus, destination: Destination | None = None
+    version: StationVersion,
+    status: MachineStatus,
+    destination: Destination | None = None,
 ) -> dict[str, tuple[Move, ...]]:
-    route, firmware = version.validated_xyz()
-    verify_xyz_configuration(route, status, require_position_in_envelope=False)
-    if status.firmware_key != firmware:
-        raise MoonrakerError("Klipper configuration changed. Revalidate the XYZ route.")
-    entry, paths = _route_plan(version, status.xyz, destination)
-    if entry is not None:
-        verify_xyz_configuration(entry, status, require_position_in_envelope=False)
+    _, _, _, paths = _plan_from_status(version, status, destination)
     return paths
 
 
@@ -176,7 +256,7 @@ class RouteWorker:
     def start(
         self,
         version: StationVersion,
-        expected_start: XYZ,
+        expected_start: XYZ | None,
         api_key: str,
         *,
         authorized: bool,
@@ -186,7 +266,10 @@ class RouteWorker:
             raise ValueError(
                 "Confirm clearance and authorization for the supervised XYZ route."
             )
-        _route_plan(version, expected_start, destination)
+        if expected_start is None or destination is not None:
+            version.draft.for_xyz()
+        else:
+            _route_plan(version, expected_start)
         with self.lock:
             if self.active:
                 raise ValueError("An XYZ route test is already running.")
@@ -208,7 +291,7 @@ class RouteWorker:
     def _execute(
         self,
         version: StationVersion,
-        expected_start: XYZ,
+        expected_start: XYZ | None,
         api_key: str,
         lease: HardwareLease,
         destination: Destination | None,
@@ -216,18 +299,21 @@ class RouteWorker:
         attempt_id = None
         with lease:
             try:
-                route, firmware = version.validated_xyz()
                 with Moonraker(version.connection, api_key) as client:
-                    entry, paths = _route_plan(version, expected_start, destination)
-                    motion = RouteMotion(client, entry or route, firmware)
-                    home = version.draft.post_homing_xyz if entry is not None else None
-                    motion.position = (
-                        home
-                        if home is not None
-                        else canonical_position(route, expected_start)
+                    status = client.machine_status()
+                    if expected_start is not None and not same_position(
+                        status.xyz, expected_start
+                    ):
+                        raise ValueError(
+                            "P1 moved since the route was planned. Check its position and try again."
+                        )
+                    route, entry, position, paths = _plan_from_status(
+                        version, status, destination
                     )
+                    motion = RouteMotion(client, entry or route, status.firmware_key)
+                    motion.position = position
                     start = motion.verify()
-                    if not same_position(start, expected_start):
+                    if not same_position(start, status.xyz):
                         raise ValueError(
                             "P1 moved since the route was planned. Check its position and try again."
                         )
@@ -248,7 +334,9 @@ class RouteWorker:
                                         motion.move(lift)
                                 _finish(attempt_id, "cancelled")
                                 self.progress = RouteProgress(
-                                    "Stopped at a verified clearance height"
+                                    "Stopped during the approach"
+                                    if phase == ENTRY_PHASE
+                                    else "Stopped at a verified clearance height"
                                 )
                                 return
                             motion.move(move)
@@ -263,6 +351,7 @@ class RouteWorker:
             except Exception as error:
                 message = str(error)
                 if attempt_id is not None:
+                    invalidate_syringe_position(version.connection)
                     try:
                         _finish(attempt_id, "fault", message)
                     except Exception:
@@ -295,9 +384,7 @@ class RouteWorker:
                     WHERE version = (SELECT max(version) FROM station_versions)
                     AND (firmware_key IS NOT NULL OR xyz_firmware_key IS NOT NULL)"""
                 )
-            self.progress = RouteProgress(
-                "Test fault cleared. Revalidate the XYZ route."
-            )
+            self.progress = RouteProgress("XYZ motion fault cleared.")
 
 
 route_worker = RouteWorker()

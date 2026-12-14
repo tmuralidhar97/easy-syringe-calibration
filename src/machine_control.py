@@ -8,16 +8,24 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Lock, Thread
 
+from src.automation_storage import StationVersion, current_stations
 from src.hardware_access import HardwareLease
 from src.moonraker import (
     HOMING_COMMANDS,
+    SYRINGE_HOMING_MODE,
+    SYRINGE_PREPARATION_MODE,
     Connection,
     MachineStatus,
     Moonraker,
     MoonrakerError,
+    invalidate_syringe_position,
+    known_syringe_position,
     verify_homing_start,
+    verify_syringe_homing_setup,
+    verify_syringe_preparation,
 )
 from src.safety import same_position
+from src.stations import SyringePreparation
 from src.storage import _database, _unresolved_homing, _unresolved_xyz_route
 
 logger = logging.getLogger(__name__)
@@ -55,6 +63,29 @@ class HomingApproval:
     operator: str
     modes: tuple[str, ...]
     partial_clearance_z: float | None = None
+
+    @classmethod
+    def validate_unloaded_syringe(
+        cls,
+        connection: Connection,
+        station_version: int | None,
+        status: MachineStatus,
+        *,
+        inspected: bool,
+    ) -> HomingApproval:
+        if not inspected:
+            raise ValueError(
+                "Confirm the syringe plunger is disconnected and the full homing path is clear."
+            )
+        verify_syringe_homing_setup(status)
+        return cls(
+            connection,
+            station_version,
+            status.firmware_key,
+            status.process_id,
+            "Station setup",
+            (SYRINGE_HOMING_MODE,),
+        )
 
     @classmethod
     def validate_route(
@@ -104,7 +135,10 @@ class HomingApproval:
             )
         if axes not in self.modes:
             raise ValueError("Validate this homing route before requesting movement.")
-        verify_homing_start(status, axes, self.partial_clearance_z)
+        if axes in (SYRINGE_HOMING_MODE, SYRINGE_PREPARATION_MODE):
+            verify_syringe_homing_setup(status)
+        else:
+            verify_homing_start(status, axes, self.partial_clearance_z)
 
 
 @dataclass(frozen=True)
@@ -114,6 +148,20 @@ class HomingProgress:
     phase: str
     status: MachineStatus | None = None
     error: str | None = None
+
+
+def verify_preparation_ready(
+    version: StationVersion, status: MachineStatus
+) -> SyringePreparation:
+    if not version.syringe_preparation_firmware_key:
+        raise ValueError("Validate the loaded travel limits in Syringe preparation.")
+    config = version.draft.for_syringe_preparation()
+    if status.firmware_key != version.syringe_preparation_firmware_key:
+        raise MoonrakerError(
+            "Klipper configuration changed. Revalidate the loaded syringe."
+        )
+    verify_syringe_preparation(version.connection, config, status)
+    return config
 
 
 def _begin(approval: HomingApproval, axes: str) -> int:
@@ -140,7 +188,7 @@ def _begin(approval: HomingApproval, axes: str) -> int:
                 approval.station_version,
                 approval.firmware_key,
                 approval.operator,
-                axes,
+                SYRINGE_HOMING_MODE if axes == SYRINGE_PREPARATION_MODE else axes,
                 _now(),
             ),
         ).lastrowid
@@ -164,6 +212,24 @@ class HomingWorker:
     def active(self) -> bool:
         return bool(self.thread and self.thread.is_alive())
 
+    def prepare(self, version: StationVersion, expected: MachineStatus) -> None:
+        approval = HomingApproval(
+            version.connection,
+            version.version,
+            expected.firmware_key,
+            expected.process_id,
+            "Station setup",
+            (SYRINGE_PREPARATION_MODE,),
+        )
+        self.start(
+            SYRINGE_PREPARATION_MODE,
+            approval,
+            expected,
+            "",
+            path_clear=True,
+            preparation=version,
+        )
+
     def start(
         self,
         axes: str,
@@ -172,14 +238,33 @@ class HomingWorker:
         api_key: str,
         *,
         path_clear: bool,
+        preparation: StationVersion | None = None,
     ) -> None:
         if not path_clear:
             raise ValueError(
                 "Confirm that the complete homing path is clear for this request."
             )
-        if axes not in approval.modes or axes not in HOMING_COMMANDS:
-            raise ValueError("Validate the requested homing route first.")
         approval.verify(axes, expected)
+        expected_syringe = None
+        preparation_config = None
+        if preparation is not None:
+            if (
+                axes != SYRINGE_PREPARATION_MODE
+                or approval.station_version != preparation.version
+                or approval.connection != preparation.connection
+                or current_stations() != preparation
+            ):
+                raise ValueError(
+                    "The station revision changed. Reload the preparation settings."
+                )
+            preparation_config = verify_preparation_ready(preparation, expected)
+            expected_syringe = known_syringe_position(approval.connection, expected)
+            if expected_syringe is None:
+                raise MoonrakerError(
+                    "Syringe position changed. Refresh status before preparation."
+                )
+        elif axes == SYRINGE_PREPARATION_MODE:
+            raise ValueError("Validate the loaded syringe preparation settings.")
         with self._lock, ExitStack() as stack:
             if self.active:
                 raise ValueError("A homing request is already in progress.")
@@ -197,7 +282,15 @@ class HomingWorker:
             owned_leases = stack.pop_all()
             self.thread = Thread(
                 target=self._execute,
-                args=(axes, approval, expected, api_key, owned_leases),
+                args=(
+                    axes,
+                    approval,
+                    expected,
+                    api_key,
+                    owned_leases,
+                    preparation_config,
+                    expected_syringe,
+                ),
                 name="p1-homing-worker",
                 daemon=True,
             )
@@ -214,6 +307,8 @@ class HomingWorker:
         expected: MachineStatus,
         api_key: str,
         leases: ExitStack,
+        preparation: SyringePreparation | None,
+        expected_syringe: float | None,
     ) -> None:
         attempt_id = None
         connection = approval.connection
@@ -230,27 +325,54 @@ class HomingWorker:
                         raise ValueError(
                             "P1 position or homing state changed. Refresh and check the path again."
                         )
+                    if (
+                        preparation is not None
+                        and known_syringe_position(connection, before)
+                        != expected_syringe
+                    ):
+                        raise MoonrakerError(
+                            "Syringe position changed before preparation."
+                        )
                     attempt_id = _begin(approval, axes)
                     self.progress = HomingProgress(
-                        connection, axes, "Waiting for Klipper to finish homing"
+                        connection,
+                        axes,
+                        "Moving to dispensing reference"
+                        if preparation is not None
+                        else "Waiting for Klipper to finish homing",
                     )
 
                     def verifying() -> None:
                         self.progress = HomingProgress(
-                            connection, axes, "Verifying homed axes"
+                            connection, axes, "Verifying homing result"
                         )
 
-                    after = client.home_axes(
-                        axes,
-                        before,
-                        partial_clearance_z=approval.partial_clearance_z,
-                        on_verify=verifying,
-                    )
+                    if preparation is not None:
+                        after = client.prepare_syringe(before, preparation)
+                    elif axes == SYRINGE_HOMING_MODE:
+                        after = client.home_syringe(before, on_verify=verifying)
+                    else:
+                        after = client.home_axes(
+                            axes,
+                            before,
+                            partial_clearance_z=approval.partial_clearance_z,
+                            on_verify=verifying,
+                        )
                 _finish(attempt_id)
                 self.progress = HomingProgress(
-                    connection, axes, "Homing complete", status=after
+                    connection,
+                    axes,
+                    "Dispensing reference reached"
+                    if preparation is not None
+                    else "Homing complete",
+                    status=after,
                 )
             except Exception as error:
+                if attempt_id is not None or axes in (
+                    SYRINGE_HOMING_MODE,
+                    SYRINGE_PREPARATION_MODE,
+                ):
+                    invalidate_syringe_position(connection)
                 message = str(error)
                 if attempt_id is not None:
                     try:
@@ -261,7 +383,12 @@ class HomingWorker:
                         )
                 logger.exception("P1 homing failed")
                 self.progress = HomingProgress(
-                    connection, axes, "Homing stopped", error=message
+                    connection,
+                    axes,
+                    "Preparation stopped"
+                    if preparation is not None
+                    else "Homing stopped",
+                    error=message,
                 )
 
     def recover(

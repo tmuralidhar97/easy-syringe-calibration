@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import asdict, replace
+from dataclasses import asdict
 
 import pandas as pd
 import streamlit as st
@@ -11,6 +11,7 @@ from src import automation_storage as repository
 from src import storage
 from src.analysis import fit_volume_model, grouped_summary, model_to_dict
 from src.automation import (
+    LIVE_SYRINGE_RUNS,
     STATION_TESTS,
     Request,
     canonical_position,
@@ -23,16 +24,24 @@ from src.hardware_access import HardwareLease
 from src.machine_control import homing_interlock, homing_worker
 from src.machine_control_ui import render_machine_control
 from src.moonraker import (
+    SYRINGE_HOME_POSITION,
     Connection,
     MachineStatus,
     Moonraker,
     MoonrakerError,
+    known_syringe_position,
     verify_configuration,
+    verify_loaded_homing_reference,
+    verify_preparation_limits,
+    verify_syringe_configuration,
     verify_syringe_homing_setup,
-    verify_xyz_configuration,
+    verify_syringe_position,
 )
 from src.plots import calibration_figure, repeatability_figure, residuals_figure
 from src.stations import (
+    P1_DISPENSING_REFERENCE,
+    PREPARATION_DEFAULTS,
+    PREPARATION_FIELDS,
     SETTING_LABELS,
     StationDraft,
     Stations,
@@ -42,15 +51,12 @@ from src.syringe import stroke_for
 from src.ui_format import format_xyz, number_columns
 from src.volume import water_density_g_ml
 from src.xyz_route import (
-    Destination,
     outstanding_xyz_route,
-    preview_xyz_route,
     route_worker,
 )
 
 UI_ERRORS = (ValueError, MoonrakerError, OSError, sqlite3.Error)
 KINDS = {
-    "xyz_route": "XYZ route test",
     "wet_trial": "Collect to dispense",
     "water_move": "Water station movement test",
     "balance_move": "Balance station movement test",
@@ -112,9 +118,16 @@ def render_stations() -> None:
         or (worker.active and worker.current.request.kind != "simulation")
     )
     if saved and saved.firmware_key:
-        st.caption(f"Revision {saved.version} · Calibration validated")
-    elif saved and saved.xyz_firmware_key:
-        st.caption(f"Revision {saved.version} · XYZ route validated")
+        validation = (
+            "Calibration validated"
+            if saved.loaded_syringe_validated
+            else "Loaded syringe validation pending"
+        )
+        st.caption(f"Revision {saved.version} · {validation}")
+    elif saved and saved.syringe_preparation_validated:
+        st.caption(
+            f"Revision {saved.version} · Syringe preparation validated · Full calibration pending"
+        )
     elif saved:
         st.caption(f"Revision {saved.version} · Draft · Live calibration disabled")
     else:
@@ -153,10 +166,35 @@ def render_stations() -> None:
     connection = Connection(url.strip(), timeout)
 
     render_machine_control(
-        connection, saved.version if saved else None, cfg.get("travel_z")
+        connection, saved.version if saved else None, cfg.get("travel_z"), saved
     )
 
     data: dict = {}
+    with st.expander(
+        "Syringe preparation",
+        expanded=not bool(saved and saved.syringe_preparation_validated),
+    ):
+        with st.grid(3, min_column_width=170):
+            for field in PREPARATION_FIELDS:
+                proposed = (
+                    P1_DISPENSING_REFERENCE
+                    if field == "controller_reference"
+                    else PREPARATION_DEFAULTS.get(field)
+                )
+                value = cfg.get(field)
+                data[field] = number(
+                    field, SETTING_LABELS[field], proposed if value is None else value
+                )
+        preparation_checked = st.checkbox(
+            "I verified the loaded path from 1.0 mm to the dispensing reference at these settings.",
+            key=f"{suffix}_syringe_preparation_checked",
+            disabled=blocked,
+        )
+        validate_preparation = st.button(
+            "Validate syringe preparation",
+            key="stations_validate_preparation",
+            disabled=blocked,
+        )
     with st.grid(2, min_column_width=260, border=True) as stations:
         for key, title, action, baseline in (
             ("water", "Water source", "Aspiration", cfg.get("source", {})),
@@ -214,51 +252,63 @@ def render_stations() -> None:
             disabled=blocked,
             help="Record toolhead clearance at travel height and at both stations.",
         )
-    xyz_checked = st.checkbox(
-        "I physically verified the XYZ path and toolhead clearance at both stations.",
-        key=f"{suffix}_xyz_checked",
-        disabled=blocked,
-    )
-    if saved and saved.xyz_firmware_key and saved.draft.post_homing_xyz is not None:
-        st.caption(
-            "After saving station changes, verify the home start again in XYZ route test."
-        )
     with st.expander("Syringe and balance"):
         with st.grid(3, min_column_width=170):
             for field, label in SETTING_LABELS.items():
-                if field not in ("xy_speed", "z_speed"):
+                if field not in ("xy_speed", "z_speed", *PREPARATION_FIELDS):
                     data[field] = number(field, label, cfg.get(field))
-        checked = st.checkbox(
-            "I verified the full fixture, syringe tip clearance, travel limits, speeds and load bounds on this machine.",
-            key=f"{suffix}_checked",
+        loaded_checked = st.checkbox(
+            "I verified the fixture and the loaded Hamilton syringe stroke and dispensing reference.",
+            key=f"{suffix}_loaded_syringe_checked",
             disabled=blocked,
+            help="Confirm both station paths, tip clearance, loaded travel, speeds and load limits. Check the physical dispensing position against the entered Klipper coordinate.",
         )
         validate = st.button(
             "Validate full calibration",
             key="stations_validate",
             disabled=blocked,
         )
-    with st.container(horizontal=True):
-        save = st.button("Save", key="stations_save", disabled=blocked)
-        validate_xyz = st.button(
-            "Validate XYZ route",
-            key="stations_validate_xyz",
-            disabled=blocked,
-        )
-    if save or validate or validate_xyz:
+    save = st.button("Save draft", key="stations_save", disabled=blocked)
+    if save or validate or validate_preparation:
         try:
             draft = StationDraft(data)
             options = {}
-            if validate or validate_xyz:
-                issues = draft.validation_errors(xyz_only=validate_xyz)
+            if validate_preparation:
+                if not preparation_checked:
+                    raise ValueError(
+                        "Confirm the loaded preparation path before validating it."
+                    )
+                preparation = draft.for_syringe_preparation()
+                verify_preparation_limits(preparation)
+                status = _status(connection)
+                verify_syringe_homing_setup(status)
+                verify_syringe_configuration(preparation, status)
+                options["syringe_preparation_firmware_key"] = status.firmware_key
+                if (
+                    saved
+                    and saved.firmware_key == status.firmware_key
+                    and saved.connection == connection
+                ):
+                    try:
+                        same_calibration = (
+                            draft.for_motion() == saved.validated_stations()
+                        )
+                    except ValueError:
+                        same_calibration = False
+                    if same_calibration:
+                        options.update(
+                            firmware_key=saved.firmware_key,
+                            validated_by=saved.validated_by,
+                            loaded_syringe_validated=saved.loaded_syringe_validated,
+                        )
+            elif validate:
+                issues = draft.validation_errors()
                 try:
                     connection.validate()
                 except ValueError as error:
                     issues.append(str(error))
-                if not (xyz_checked if validate_xyz else checked):
-                    issues.append(
-                        "Confirm that you verified the fixture and safety limits."
-                    )
+                if not loaded_checked:
+                    issues.append("Confirm the physical checks before validating.")
                 if issues:
                     st.error(
                         "Check these settings before validating.\n\n"
@@ -266,25 +316,37 @@ def render_stations() -> None:
                     )
                     return
                 status = _status(connection)
-                if validate_xyz:
-                    route = draft.for_xyz()
-                    verify_xyz_configuration(
-                        route,
-                        status,
-                        require_position_in_envelope=False,
-                    )
-                    options = {
-                        "xyz_firmware_key": status.firmware_key,
-                        "xyz_validated_by": "Station setup",
-                    }
+                candidate = draft.for_motion()
+                verify_configuration(candidate, status)
+                if preparation_checked:
+                    verify_preparation_limits(candidate)
                 else:
-                    candidate = draft.for_motion()
-                    verify_configuration(candidate, status)
-                    preview(candidate, status.xyz)
-                    options = {
-                        "firmware_key": status.firmware_key,
-                        "validated_by": "Station setup",
-                    }
+                    verify_syringe_position(status, candidate.controller_reference)
+                preview(candidate, status.xyz)
+                options = {
+                    "firmware_key": status.firmware_key,
+                    "validated_by": "Station setup",
+                    "loaded_syringe_validated": True,
+                    "syringe_preparation_firmware_key": status.firmware_key
+                    if preparation_checked
+                    else None,
+                }
+            if (
+                saved
+                and saved.syringe_preparation_firmware_key
+                and saved.connection == connection
+                and not options.get("syringe_preparation_firmware_key")
+                and options.get("firmware_key", saved.syringe_preparation_firmware_key)
+                == saved.syringe_preparation_firmware_key
+                and all(
+                    draft.data.get(field)
+                    == cfg.get(field, PREPARATION_DEFAULTS.get(field))
+                    for field in PREPARATION_FIELDS
+                )
+            ):
+                options["syringe_preparation_firmware_key"] = (
+                    saved.syringe_preparation_firmware_key
+                )
             revision = repository.save_stations(
                 draft,
                 connection,
@@ -295,9 +357,9 @@ def render_stations() -> None:
         except UI_ERRORS as error:
             st.error(str(error))
         else:
-            if validate_xyz:
+            if validate_preparation:
                 st.session_state["station_notice"] = (
-                    f"Saved station revision {revision} for XYZ testing."
+                    "Loaded syringe preparation validated."
                 )
             elif validate:
                 st.session_state["station_notice"] = (
@@ -349,56 +411,14 @@ def _render_preview(
         )
 
 
-def _render_xyz_home_setup(saved: repository.StationVersion, blocked: bool) -> None:
-    config, firmware = saved.validated_xyz()
-    st.caption(
-        f"With P1 parked after homing, check the straight path at its current height "
-        f"to X{config.source.x:.2f}, Y{config.source.y:.2f} above the water source."
-    )
-    validated_by = saved.xyz_validated_by or saved.validated_by
-    cleared = st.checkbox(
-        "P1 is at its post-homing position and I verified this path is clear.",
-        key=f"xyz_home_clear_{saved.version}",
-        disabled=blocked,
-    )
-    if st.button(
-        "Save home start",
-        key="xyz_save_home",
-        disabled=blocked or not cleared,
-    ):
-        try:
-            status = _status(saved.connection)
-            draft = StationDraft({**saved.draft.data, "post_homing_xyz": status.xyz})
-            candidate = replace(
-                saved,
-                stations=draft,
-                xyz_firmware_key=firmware,
-                xyz_validated_by=validated_by,
-            )
-            preview_xyz_route(candidate, status)
-            repository.save_stations(
-                draft,
-                saved.connection,
-                saved.version,
-                operator=saved.operator,
-                firmware_key=saved.firmware_key,
-                validated_by=saved.validated_by,
-                xyz_firmware_key=firmware,
-                xyz_validated_by=validated_by,
-            )
-        except UI_ERRORS as error:
-            st.error(str(error))
-        else:
-            st.rerun()
-
-
-def _render_xyz_route(
-    saved: repository.StationVersion | None, homing_blocks_start: bool
-) -> None:
-    if saved is None:
-        st.info("Save the coordinates in Station setup.")
-        return
-    geometry = saved.draft.data
+def render_station_moves() -> None:
+    st.header("Station moves", anchor=False, divider="blue")
+    saved = repository.current_stations()
+    _, homing_attempt = homing_interlock()
+    homing_blocks_start = homing_worker.active or homing_attempt is not None
+    if homing_blocks_start:
+        st.info("Finish or recover homing in Station setup before starting a move.")
+    geometry = saved.draft.data if saved else {}
     for key, label in (("source", "Collection point"), ("balance", "Weighing station")):
         station = geometry.get(key) or {}
         xyz = tuple(station.get(axis) for axis in ("x", "y", "work_z"))
@@ -407,6 +427,37 @@ def _render_xyz_route(
 
     active = route_worker.active
     attempt = outstanding_xyz_route()
+
+    with st.container(horizontal=True):
+        collect = st.button(
+            "Collect",
+            key="xyz_collect",
+            type="primary",
+            icon=":material/water_drop:",
+        )
+        weigh = st.button("Weighing", key="xyz_weigh", icon=":material/scale:")
+    if collect or weigh:
+        try:
+            if saved is None:
+                raise ValueError(
+                    "Save the station coordinates and travel limits in Station setup."
+                )
+            if attempt or homing_blocks_start:
+                raise ValueError(
+                    "Finish or recover the outstanding motion operation first."
+                )
+            route_worker.start(
+                saved,
+                None,
+                "",
+                authorized=True,
+                destination="source" if collect else "balance",
+            )
+        except UI_ERRORS as error:
+            st.error(str(error))
+        else:
+            st.rerun()
+
     if attempt and not active:
         st.error(attempt["error"] or "An interrupted XYZ route needs inspection.")
         st.caption(
@@ -420,80 +471,15 @@ def _render_xyz_route(
             else:
                 st.rerun()
         return
-    if not (saved.xyz_firmware_key or saved.firmware_key):
-        st.info("Validate the XYZ route in **Station setup**.")
-        issues = saved.draft.validation_errors(xyz_only=True)
-        if issues:
+    if saved is None:
+        st.info("Save the station coordinates and travel limits in Station setup.")
+        return
+    issues = saved.draft.validation_errors(xyz_only=True)
+    if issues:
+        if not (collect or weigh):
             with st.expander("Missing or invalid XYZ settings"):
                 st.markdown("\n".join(f"- {issue}" for issue in issues))
-        st.button("Run XYZ route", key="xyz_start", disabled=True)
         return
-    config, _ = saved.validated_xyz()
-    blocked = active or worker.active or homing_blocks_start
-    home = saved.draft.post_homing_xyz if saved.xyz_firmware_key else None
-    if home is None:
-        with st.expander("Set home start", expanded=True):
-            _render_xyz_home_setup(saved, blocked)
-    else:
-        with st.expander(f"Home start saved · XYZ {format_xyz(home)} mm"):
-            _render_xyz_home_setup(saved, blocked)
-    nonce = st.session_state.get("xyz_arm_nonce", 0)
-    authorized = st.checkbox(
-        "The route is clear and I have exclusive control of P1.",
-        key=f"xyz_arm_{saved.version}_{nonce}",
-        disabled=blocked,
-    )
-
-    movement_disabled = blocked or not authorized
-    with st.container(horizontal=True):
-        collect = st.button(
-            "Collect",
-            key="xyz_collect",
-            disabled=movement_disabled,
-            type="primary",
-            icon=":material/water_drop:",
-        )
-        weigh = st.button(
-            "Weighing",
-            key="xyz_weigh",
-            disabled=movement_disabled,
-            type="primary",
-            icon=":material/scale:",
-        )
-    with st.container(horizontal=True):
-        show = st.button("Preview XYZ route", key="xyz_preview", disabled=blocked)
-        start = st.button(
-            "Run XYZ route",
-            key="xyz_start",
-            disabled=movement_disabled,
-        )
-    destination: Destination | None = None
-    if collect:
-        destination = "source"
-    elif weigh:
-        destination = "balance"
-    move = start or destination is not None
-    if show or move:
-        if move:
-            st.session_state["xyz_arm_nonce"] = nonce + 1
-        try:
-            status = _status(saved.connection)
-            paths = preview_xyz_route(saved, status, destination)
-            if move:
-                route_worker.start(
-                    saved,
-                    status.xyz,
-                    "",
-                    authorized=authorized,
-                    destination=destination,
-                )
-            else:
-                _render_preview(config, paths, (), status.xyz)
-        except UI_ERRORS as error:
-            st.error(str(error))
-        else:
-            if move:
-                st.rerun()
     st.fragment(_render_xyz_progress, run_every=0.5 if active else None)(active)
 
 
@@ -509,19 +495,21 @@ def _render_xyz_progress(was_active: bool) -> None:
         st.button("Stop XYZ route", on_click=route_worker.stop.set)
 
 
-def render_automation() -> None:
-    st.header("Automated runs", anchor=False, divider="blue")
+def render_calibration_runs() -> None:
+    st.header("Calibration runs", anchor=False, divider="blue")
     saved = repository.current_stations()
-    kind = st.selectbox(
-        "Run type", tuple(KINDS), format_func=KINDS.get, key="auto_kind"
+    kind = st.segmented_control(
+        "Calibration type",
+        tuple(KINDS),
+        default="wet_trial",
+        required=True,
+        format_func=KINDS.get,
+        key="calibration_kind",
     )
     _, homing_attempt = homing_interlock()
     homing_blocks_start = homing_worker.active or homing_attempt is not None
     if homing_blocks_start:
         st.info("Finish or recover homing in Station setup before starting a run.")
-    if kind == "xyz_route":
-        _render_xyz_route(saved, homing_blocks_start)
-        return
     config = None
     if saved:
         if saved.firmware_key:
@@ -535,6 +523,11 @@ def render_automation() -> None:
         st.caption(f"Station revision {saved.version} · {saved.connection.url}")
     else:
         st.info("Validate the calibration in Station setup before running it live.")
+    loaded_ready = bool(saved and saved.firmware_key and saved.loaded_syringe_validated)
+    if kind in LIVE_SYRINGE_RUNS and not loaded_ready:
+        st.info(
+            "Validate the loaded syringe stroke and dispensing reference in Station setup."
+        )
     if saved and st.button(
         "Read Klipper status", key="auto_status", disabled=worker.active
     ):
@@ -568,7 +561,7 @@ def render_automation() -> None:
                 st.caption(f"{SETTING_LABELS[tag]} · {value}")
 
     if reset_kind := st.session_state.pop("auto_reset_kind", None):
-        for field in ("arm", "reference", "fixture"):
+        for field in ("arm", "reference", "fixture", "loaded_home_path"):
             st.session_state[f"auto_{field}_{reset_kind}"] = False
     wet = kind in ("wet_trial", "repeated")
     transfer_steps = None
@@ -641,13 +634,23 @@ def render_automation() -> None:
         st.warning(
             "Measurements stay experimental until the syringe leak repair is verified."
         )
-    home_syringe = kind not in STATION_TESTS and st.checkbox(
-        "Home syringe at start",
-        key=f"auto_home_syringe_{kind}",
-        help="Uses the syringe limit switch and the HOME_SYRINGE macro in Klipper.",
+    home_syringe = (
+        kind in LIVE_SYRINGE_RUNS
+        and loaded_ready
+        and config is not None
+        and config.controller_reference == SYRINGE_HOME_POSITION
+        and st.checkbox(
+            "Home syringe at start",
+            key=f"auto_home_syringe_{kind}",
+            help="Uses HOME_SYRINGE when its 1.0 mm retract position matches the independently validated dispensing reference.",
+        )
     )
-    reference = not home_syringe and st.checkbox(
-        "I checked the syringe reference against Klipper.",
+    loaded_home_path = home_syringe and st.checkbox(
+        "I verified the complete switch-seeking and retract path with the syringe attached.",
+        key=f"auto_loaded_home_path_{kind}",
+    )
+    reference = st.checkbox(
+        "I independently verified the syringe dispensing reference for this setup.",
         key=f"auto_reference_{kind}",
     )
     fixture = st.checkbox(
@@ -685,8 +688,19 @@ def render_automation() -> None:
         motor = verify_configuration(config, status)
         if home_syringe:
             verify_syringe_homing_setup(status)
+            verify_loaded_homing_reference(config)
         if saved.firmware_key and status.firmware_key != saved.firmware_key:
             raise ValueError("Klipper configuration changed. Revalidate stations.")
+        if (
+            kind in LIVE_SYRINGE_RUNS
+            and saved.syringe_preparation_validated
+            and not home_syringe
+            and known_syringe_position(saved.connection, status)
+            != config.controller_reference
+        ):
+            raise MoonrakerError(
+                "Move the homed syringe to its dispensing reference in Station setup."
+            )
         position = status.xyz
         if show_status:
             _status_caption(status)
@@ -731,7 +745,9 @@ def render_automation() -> None:
         and saved is not None
         and saved.firmware_key
         and armed
-        and (reference or home_syringe)
+        and reference
+        and (kind not in LIVE_SYRINGE_RUNS or loaded_ready)
+        and (not home_syringe or loaded_home_path)
         and fixture
         and operator.strip()
         and (kind == "wet_trial" or preview_matches)
@@ -773,6 +789,7 @@ def render_automation() -> None:
                     authorized=armed,
                     reference_verified=reference,
                     home_syringe=home_syringe,
+                    loaded_home_path_verified=loaded_home_path,
                     fixture_verified=fixture,
                     expected_start=expected_start,
                 )

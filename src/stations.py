@@ -5,6 +5,8 @@ from math import isfinite
 from typing import Any
 
 XYZ = tuple[float, float, float]
+P1_DISPENSING_REFERENCE = 48.0
+PREPARATION_DEFAULTS = {"preparation_speed": 4.0, "preparation_acceleration": 4.0}
 SETTING_LABELS = {
     "xy_speed": "XY speed (mm/s)",
     "z_speed": "Z speed (mm/s)",
@@ -12,15 +14,50 @@ SETTING_LABELS = {
     "dispensing_speed": "Dispensing speed (mm/s)",
     "aspiration_acceleration": "Aspiration acceleration (mm/s²)",
     "dispensing_acceleration": "Dispensing acceleration (mm/s²)",
+    "preparation_speed": "Preparation speed (mm/s)",
+    "preparation_acceleration": "Preparation acceleration (mm/s²)",
     "aspiration_settle": "Aspiration settling (s)",
     "dispensing_settle": "Dispensing settling (s)",
-    "syringe_reference": "Physical syringe reference (mm)",
-    "controller_reference": "Klipper coordinate at physical reference (mm)",
-    "syringe_minimum": "Minimum physical syringe position (mm)",
-    "syringe_maximum": "Maximum physical syringe position (mm)",
+    "syringe_reference": "Physical dispensing reference (mm)",
+    "controller_reference": "Klipper coordinate at dispensing reference (mm)",
+    "syringe_minimum": "Minimum loaded syringe position (mm)",
+    "syringe_maximum": "Maximum loaded syringe position (mm)",
     "max_load_g": "Maximum gross container load (g)",
     "max_water_g_per_mm": "Verified upper bound for water per mm of stroke (g/mm)",
 }
+
+
+@dataclass(frozen=True)
+class SyringePreparation:
+    controller_reference: float
+    syringe_reference: float
+    syringe_minimum: float
+    syringe_maximum: float
+    preparation_speed: float
+    preparation_acceleration: float
+
+    def validate(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is None:
+                raise ValueError(f"{SETTING_LABELS[field.name]} is required.")
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError(
+                    f"{SETTING_LABELS[field.name]} must be a finite number."
+                )
+        if not self.syringe_minimum < self.syringe_maximum:
+            raise ValueError(
+                "The minimum loaded syringe position must be below the maximum."
+            )
+        if not self.syringe_minimum <= self.syringe_reference <= self.syringe_maximum:
+            raise ValueError(
+                "The physical dispensing reference must be inside the loaded limits."
+            )
+        if self.preparation_speed <= 0 or self.preparation_acceleration <= 0:
+            raise ValueError("Preparation speed and acceleration must be positive.")
+
+
+PREPARATION_FIELDS = tuple(field.name for field in fields(SyringePreparation))
 
 
 @dataclass(frozen=True)
@@ -55,7 +92,14 @@ class XYZRoute:
     def from_dict(cls, data: dict):
         return cls(
             **{
-                **{field.name: data[field.name] for field in fields(cls)},
+                **{
+                    field.name: (
+                        data.get(field.name, PREPARATION_DEFAULTS[field.name])
+                        if field.name in PREPARATION_DEFAULTS
+                        else data[field.name]
+                    )
+                    for field in fields(cls)
+                },
                 "source": Station(**data["source"]),
                 "balance": Station(**data["balance"]),
                 "minimum": tuple(data["minimum"]),
@@ -90,6 +134,8 @@ class Stations(XYZRoute):
     dispensing_settle: float
     max_load_g: float
     max_water_g_per_mm: float
+    preparation_speed: float = PREPARATION_DEFAULTS["preparation_speed"]
+    preparation_acceleration: float = PREPARATION_DEFAULTS["preparation_acceleration"]
 
     def validate(self) -> None:
         StationDraft(asdict(self)).validate()
@@ -208,7 +254,7 @@ class StationDraft:
             )
 
         notes = self.data.get("geometry_notes")
-        if not isinstance(notes, str) or not notes.strip():
+        if not xyz_only and (not isinstance(notes, str) or not notes.strip()):
             errors.append(
                 "Document the verified toolhead envelope and syringe tip clearances."
             )
@@ -220,7 +266,7 @@ class StationDraft:
             else SETTING_LABELS
         )
         for field, label in labels.items():
-            value = number(self.data.get(field), label)
+            value = number(self.data.get(field, PREPARATION_DEFAULTS.get(field)), label)
             settings[field] = value
             if value is None:
                 continue
@@ -264,11 +310,24 @@ class StationDraft:
 
     def for_xyz(self) -> XYZRoute:
         self.validate(xyz_only=True)
-        return XYZRoute.from_dict(self.data)
+        notes = self.data.get("geometry_notes")
+        return XYZRoute.from_dict(
+            {**self.data, "geometry_notes": notes if isinstance(notes, str) else ""}
+        )
 
     def for_motion(self) -> Stations:
         self.validate()
         return Stations.from_dict(self.data)
+
+    def for_syringe_preparation(self) -> SyringePreparation:
+        config = SyringePreparation(
+            **{
+                name: self.data.get(name, PREPARATION_DEFAULTS.get(name))
+                for name in PREPARATION_FIELDS
+            }
+        )
+        config.validate()
+        return config
 
 
 SIMULATION_STATIONS = Stations(

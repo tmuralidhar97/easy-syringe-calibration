@@ -129,8 +129,14 @@ def test_automated_live_controls_require_station_setup_without_a_manual_session(
     app.run()
     assert not app.exception
     assert not any(toggle.key == "auto_sim" for toggle in app.toggle)
-    assert "Simulation" not in app.selectbox(key="auto_kind").options
-    app.selectbox(key="auto_kind").select("wet_trial").run()
+    assert not any(
+        widget.key in ("auto_kind", "calibration_kind") for widget in app.selectbox
+    )
+    assert not any(widget.key == "auto_start" for widget in app.button)
+    assert not app.button(key="xyz_collect").disabled
+    assert not app.button(key="xyz_weigh").disabled
+    app.session_state["calibration_tab"] = "Calibration runs"
+    app.run()
     assert not app.exception
     assert app.button(key="auto_preview_button").disabled
     assert app.button(key="auto_start").disabled
@@ -148,6 +154,13 @@ def test_station_configuration_starts_without_physical_coordinates(
     assert app.number_input(key="station_new_water_x").value is None
     assert app.number_input(key="station_new_travel_z").value is None
     assert not app.button(key="stations_validate").disabled
+    assert not any(button.key == "stations_validate_xyz" for button in app.button)
+    app.session_state["calibration_tab"] = "Automated"
+    app.run()
+    assert not app.button(key="xyz_collect").disabled
+    assert not app.button(key="xyz_weigh").disabled
+    app.button(key="xyz_collect").click().run()
+    assert any("Save the station coordinates" in alert.value for alert in app.error)
 
 
 def test_offline_station_draft_survives_restart_and_lists_validation_issues(
@@ -204,13 +217,12 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
     reopened.button(key="stations_validate").click().run()
     assert not reopened.exception
     errors = " ".join(alert.value for alert in reopened.error)
-    assert "Physical syringe reference (mm) is required." in errors
+    assert "Physical dispensing reference (mm) is required." in errors
     assert "Aspiration speed (mm/s) must be positive." in errors
-    assert "Confirm that you verified the fixture" in errors
+    assert "Confirm the physical checks before validating." in errors
     assert current_stations() == saved
 
-    reopened.session_state["calibration_tab"] = "Automated"
-    reopened.session_state["auto_kind"] = "wet_trial"
+    reopened.session_state["calibration_tab"] = "Calibration runs"
     reopened.run()
     assert not reopened.exception
     assert reopened.button(key="auto_start").label == "Collect to dispense"
@@ -224,6 +236,10 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
 
 def test_station_display_formats_do_not_round_saved_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    monkeypatch.setattr(
+        "src.machine_control_ui.Moonraker.live_readout",
+        lambda client, *, observe_syringe: None,
+    )
     config = replace(
         SIMULATION_STATIONS,
         source=replace(SIMULATION_STATIONS.source, x=10.123456789),

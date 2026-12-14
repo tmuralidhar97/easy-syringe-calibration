@@ -17,7 +17,11 @@ from src.analysis import (
     predict_microsteps,
 )
 from src.automation_storage import current_stations
-from src.automation_ui import render_automation, render_stations
+from src.automation_ui import (
+    render_calibration_runs,
+    render_station_moves,
+    render_stations,
+)
 from src.balance import Balance, MassMeasurement, SimulatedBalance
 from src.calibration import (
     CalibrationSession,
@@ -477,17 +481,35 @@ active_session = next(
 )
 st.session_state["active_session"] = active_session
 
-hardware_tab, automation_tab, records_tab, analysis_tab, history_tab, stations_tab = (
-    st.tabs(
-        ["Manual", "Automated", "Measurements", "Analysis", "History", "Station setup"],
-        key="calibration_tab",
-        on_change="rerun",
-    )
+(
+    hardware_tab,
+    automation_tab,
+    calibration_tab,
+    records_tab,
+    analysis_tab,
+    history_tab,
+    stations_tab,
+) = st.tabs(
+    [
+        "Manual",
+        "Automated",
+        "Calibration runs",
+        "Measurements",
+        "Analysis",
+        "History",
+        "Station setup",
+    ],
+    key="calibration_tab",
+    on_change="rerun",
 )
 
 if automation_tab.open:
     with automation_tab:
-        render_automation()
+        render_station_moves()
+    st.stop()
+if calibration_tab.open:
+    with calibration_tab:
+        render_calibration_runs()
     st.stop()
 if stations_tab.open:
     with stations_tab:

@@ -75,6 +75,7 @@ def fixture_revision():
         None,
         firmware_key="config",
         validated_by="Operator",
+        loaded_syringe_validated=True,
     )
     return repository.current_stations()
 
@@ -131,7 +132,7 @@ def test_incomplete_draft_cannot_be_validated_or_open_hardware(monkeypatch):
     saved = repository.current_stations()
     assert saved.draft == draft
     assert saved.firmware_key is None
-    with pytest.raises(ValueError, match="Physical syringe reference"):
+    with pytest.raises(ValueError, match="Physical dispensing reference"):
         repository.save_stations(
             draft, connection, revision, firmware_key="config", validated_by="Operator"
         )
@@ -378,6 +379,7 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
         None,
         firmware_key="config",
         validated_by="Operator",
+        loaded_syringe_validated=True,
     )
     revision = repository.current_stations()
     for kind in ("water_move", "balance_move", "dry_syringe"):
@@ -427,8 +429,7 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
     app = AppTest.from_file(
         str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
     )
-    app.session_state["calibration_tab"] = "Automated"
-    app.session_state["auto_kind"] = "wet_trial"
+    app.session_state["calibration_tab"] = "Calibration runs"
     app.run()
     assert app.button(key="auto_start").label == "Collect to dispense"
     assert app.button(key="auto_start").disabled

@@ -16,7 +16,7 @@ from src.calibration import CalibrationRecord, CalibrationSession
 from src.config import CALIBRATION
 
 DATA_DIRECTORY = CALIBRATION.data_directory
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _RECORD_COLUMNS = tuple(field.name for field in fields(CalibrationRecord))
 _BOOLEAN_COLUMNS = ("stable", "simulated", "included")
 _WINDOW_COLUMNS = ("initial_stable_readings_g", "final_stable_readings_g")
@@ -234,7 +234,7 @@ _HOMING_SCHEMA = """
         station_version INTEGER REFERENCES station_versions(version),
         firmware_key TEXT NOT NULL,
         operator TEXT NOT NULL,
-        axes TEXT NOT NULL CHECK (axes IN ('XYZ', 'X', 'Y')),
+        axes TEXT NOT NULL CHECK (axes IN ('XYZ', 'X', 'Y', 'syringe')),
         started_at TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'fault')),
         error TEXT,
@@ -393,7 +393,17 @@ def _initialize(connection: sqlite3.Connection, directory: Path) -> None:
         if version == 3:
             for statement in _XYZ_ROUTE_SCHEMA:
                 connection.execute(statement)
-            connection.execute("PRAGMA user_version = 4")
+            version = 4
+        if version == 4:
+            connection.execute(
+                "ALTER TABLE homing_attempts RENAME TO previous_homing_attempts"
+            )
+            connection.execute(_HOMING_SCHEMA)
+            connection.execute(
+                "INSERT INTO homing_attempts SELECT * FROM previous_homing_attempts"
+            )
+            connection.execute("DROP TABLE previous_homing_attempts")
+            connection.execute("PRAGMA user_version = 5")
         elif version != SCHEMA_VERSION:
             raise ValueError(
                 f"Unsupported calibration database schema version {version}."
