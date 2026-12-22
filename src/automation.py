@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
@@ -12,16 +13,21 @@ from time import monotonic, sleep
 from typing import Protocol
 
 from src import automation_storage as repository
+from src import storage
 from src.balance import Balance, KernBalance, MassMeasurement, SimulatedBalance
 from src.calibration import CalibrationSession, create_measurement_record
 from src.config import BALANCE
 from src.hardware_access import HardwareLease
+from src.machine_control import homing_interlock, syringe_motion_attempt
 from src.moonraker import (
     MachineStatus,
     Moonraker,
     MoonrakerError,
     MotionBusy,
     UncertainMotion,
+    invalidate_syringe_position,
+    known_syringe_position,
+    record_syringe_position,
     verify_configuration,
     verify_syringe_position,
     verify_xyz_configuration,
@@ -32,6 +38,7 @@ from src.syringe import (
     P1_MOTOR_CONFIGURATION,
     MotorConfiguration,
     SyringeStroke,
+    steps_for_displacement,
     stroke_for,
 )
 from src.volume import mass_to_volume_ml
@@ -39,12 +46,12 @@ from src.volume import mass_to_volume_ml
 logger = logging.getLogger(__name__)
 STATION_TESTS = ("water_move", "balance_move")
 LIVE_WEIGHING_RUNS = ("wet_trial", "repeated")
+LIVE_SYRINGE_RUNS = ("dry_syringe", *LIVE_WEIGHING_RUNS)
 
 
 class State(StrEnum):
     IDLE = "IDLE"
     PREFLIGHT = "PREFLIGHT"
-    HOME_SYRINGE = "HOME_SYRINGE"
     MEASURE_INITIAL_MASS = "MEASURE_INITIAL_MASS"
     MOVE_TO_SOURCE = "MOVE_TO_SOURCE"
     ASPIRATE = "ASPIRATE"
@@ -78,7 +85,6 @@ class Request:
     expected_start: XYZ | None = None
     simulation_fixture: Stations = SIMULATION_STATIONS
     api_key: str = field(default="", repr=False)
-    home_syringe: bool = False
 
     @property
     def stations(self) -> Stations:
@@ -97,8 +103,6 @@ class Request:
             "repeated",
         ):
             raise ValueError("Unknown commissioning stage.")
-        if self.home_syringe and self.kind not in ("dry_syringe", *LIVE_WEIGHING_RUNS):
-            raise ValueError("Syringe homing is available for live syringe runs.")
         if self.kind == "simulation":
             if self.version is not None or self.session.mode != "simulation":
                 raise ValueError(
@@ -109,7 +113,7 @@ class Request:
             and self.version.firmware_key
             and self.authorized
             and self.fixture_verified
-            and (self.reference_verified or self.home_syringe)
+            and self.reference_verified
             and self.session.operator
             and self.session.mode == "real"
             and self.session.leakage_validated is not None
@@ -119,6 +123,12 @@ class Request:
                 "Live work requires validated stations, supervision, verified reference and fixture checks."
             )
         self.stations.validate()
+        if self.kind in LIVE_SYRINGE_RUNS and (
+            not self.version or not self.version.loaded_syringe_validated
+        ):
+            raise ValueError(
+                "Validate the loaded syringe stroke and dispensing reference in Settings."
+            )
         motor = MotorConfiguration.from_session(self.session)
         if self.kind != "simulation" and motor != P1_MOTOR_CONFIGURATION:
             raise ValueError("This worker requires the configured P1 motor conversion.")
@@ -261,19 +271,57 @@ class LiveXYZMotion:
 class LiveMotion(LiveXYZMotion):
     config: Stations
 
-    def __init__(self, client: Moonraker, version: repository.StationVersion):
+    def __init__(
+        self,
+        client: Moonraker,
+        version: repository.StationVersion,
+        *,
+        require_prepared: bool = False,
+        dry_syringe: bool = False,
+    ):
         config = version.validated_stations()
         assert version.firmware_key is not None
         super().__init__(client, config, version.firmware_key)
         self.plunger = config.controller_reference
         self.telemetry = False
         self.motor_was_enabled = False
+        self.loaded_syringe_validated = version.loaded_syringe_validated
+        self.connection = version.connection
+        self.require_prepared = require_prepared
+        self.dry_syringe = dry_syringe
+        self.verifying_stroke = False
+        self.tracked_run: bool | None = None
+        self.syringe_status: MachineStatus | None = None
 
     def _verify_configuration(self, status: MachineStatus) -> None:
         verify_configuration(self.config, status)
 
     def verify(self, *, reference: bool = False) -> XYZ:
         status = self._verified_status()
+        if reference:
+            position = known_syringe_position(self.connection, status)
+            if self.require_prepared and position != self.config.controller_reference:
+                raise MoonrakerError(
+                    "Move the homed syringe to its dispensing reference before starting calibration."
+                )
+            if self.tracked_run is None:
+                self.tracked_run = position is not None
+        if (
+            self.require_prepared
+            and not self.verifying_stroke
+            and (known_syringe_position(self.connection, status) != self.plunger)
+        ):
+            raise MoonrakerError(
+                "The commanded syringe position is uncertain. Home and prepare the syringe."
+            )
+        if self.tracked_run and (
+            status.syringe_enabled is not True
+            or not status.syringe_home_state
+            or status.syringe_home_state[0] != 1
+        ):
+            raise MoonrakerError(
+                "Syringe homing or motor state was lost during calibration."
+            )
         if self.telemetry and status.syringe_position is None:
             raise MoonrakerError("Syringe position telemetry disappeared.")
         if self.motor_was_enabled and status.syringe_enabled is False:
@@ -287,36 +335,106 @@ class LiveMotion(LiveXYZMotion):
             )
         self.telemetry = status.syringe_position is not None
         self.motor_was_enabled |= status.syringe_enabled is True
+        self.syringe_status = status
         return status.xyz
 
-    def home_syringe(self, expected_start: XYZ) -> None:
-        status = self._verified_status()
-        if not same_position(status.xyz, expected_start):
+    def verify_syringe_start(self, stroke: SyringeStroke, *, aspiration: bool) -> None:
+        if not self.loaded_syringe_validated:
             raise ValueError(
-                "The live start position changed after preview. Inspect and plan again."
+                "Validate the loaded syringe stroke and dispensing reference before movement."
             )
-        if canonical_position(self.config, status.xyz)[2] != self.config.travel_z:
-            raise ValueError(
-                "Place the toolhead at the validated travel height before homing the syringe."
+        position = self.verify()
+        assert self.syringe_status is not None
+        tracked = known_syringe_position(
+            self.connection, self.syringe_status, aspirated_only=not aspiration
+        )
+        if tracked != self.plunger:
+            raise MoonrakerError(
+                "A verified syringe position is required for this stroke."
             )
-        self.client.home_syringe(status, self.config.controller_reference)
-        self.motor_was_enabled = True
-        self._after_motion()
-
-    def syringe(self, stroke: SyringeStroke, *, aspiration: bool) -> None:
-        self.verify()
+        station = self.config.source if aspiration else self.config.balance
+        if self.dry_syringe:
+            if canonical_position(self.config, position)[2] != self.config.travel_z:
+                raise MoonrakerError(
+                    "Dry syringe strokes require the validated travel height."
+                )
+        elif not same_position(position, station.work):
+            raise MoonrakerError(
+                "Move to the verified collection point before aspirating."
+                if aspiration
+                else "Move to the verified weighing point before dispensing."
+            )
         if self.plunger != (
             self.config.controller_reference if aspiration else stroke.aspiration_target
         ):
             raise MoonrakerError(
                 "Syringe start position does not match the planned stroke."
             )
+
+    def syringe(self, stroke: SyringeStroke, *, aspiration: bool) -> None:
+        self.verify_syringe_start(stroke, aspiration=aspiration)
         target = stroke.aspiration_target if aspiration else stroke.dispense_target
         self.client.move_syringe(self.config, target, aspiration=aspiration)
         self.plunger = target
         # A synchronized stroke should leave the motor holding if Klipper exposes enable status.
         self.motor_was_enabled = True
-        self._after_motion()
+        self.verifying_stroke = True
+        try:
+            self._after_motion()
+        finally:
+            self.verifying_stroke = False
+        assert self.syringe_status is not None
+        record_syringe_position(
+            self.connection, self.syringe_status, target, aspirated=aspiration
+        )
+        if known_syringe_position(self.connection, self.syringe_status) != target:
+            raise UncertainMotion(
+                "Could not confirm the commanded syringe position after the stroke."
+            )
+
+
+def manual_syringe_stroke(
+    version: repository.StationVersion, displacement: float, *, aspiration: bool
+) -> MachineStatus:
+    with HardwareLease(automation=True), Moonraker(version.connection) as client:
+        if version != repository.current_stations():
+            raise ValueError(
+                "The station settings changed. Refresh before moving the syringe."
+            )
+        block, attempt = homing_interlock()
+        if block or attempt:
+            raise ValueError(
+                block or "Recover the outstanding syringe motion before proceeding."
+            )
+        motion = LiveMotion(client, version, require_prepared=True)
+        if not version.loaded_syringe_validated:
+            raise ValueError("Validate the loaded syringe limits in Settings.")
+        status = motion._verified_status()
+        motor = MotorConfiguration.from_klipper(status.syringe_settings)
+        position = known_syringe_position(
+            version.connection, status, aspirated_only=not aspiration
+        )
+        if aspiration and position != motion.config.controller_reference:
+            raise MoonrakerError(
+                "Prepare the homed syringe at its dispensing reference before aspirating."
+            )
+        if position is None:
+            raise MoonrakerError(
+                "Dispensing requires a verified aspiration with position tracking intact."
+            )
+        if not aspiration:
+            displacement = motion.config.controller_reference - position
+        stroke = stroke_for(
+            motion.config, steps_for_displacement(displacement, motor), motor=motor
+        )
+        motion.plunger = position
+        motion.verify_syringe_start(stroke, aspiration=aspiration)
+        with syringe_motion_attempt(
+            version, status, "aspiration" if aspiration else "dispensing"
+        ):
+            motion.syringe(stroke, aspiration=aspiration)
+        assert motion.syringe_status is not None
+        return motion.syringe_status
 
 
 def canonical_position(config: XYZRoute, position: XYZ) -> XYZ:
@@ -369,7 +487,12 @@ def _hardware(request: Request):
             client = stack.enter_context(
                 Moonraker(request.version.connection, request.api_key)
             )
-            motion = LiveMotion(client, request.version)
+            motion = LiveMotion(
+                client,
+                request.version,
+                require_prepared=request.kind in LIVE_SYRINGE_RUNS,
+                dry_syringe=request.kind == "dry_syringe",
+            )
             if request.kind in LIVE_WEIGHING_RUNS:
                 balance = KernBalance(
                     port=BALANCE.port,
@@ -450,10 +573,11 @@ class Run:
         while True:
             position = canonical_position(config, motion.verify(reference=True))
             config.check_xyz(position)
-            if position[2] != config.travel_z:
+            if self.request.kind == "dry_syringe" and position[2] != config.travel_z:
                 raise ValueError(
-                    "Wet trials and dry syringe tests must start at the validated travel height."
+                    "Dry syringe tests must start at the validated travel height."
                 )
+            retract(config, position)
             with self.condition:
                 if self.stopping:
                     raise Cancelled("Software stop at a verified travel checkpoint.")
@@ -564,18 +688,6 @@ class Run:
 
     def _work(self, motion: Motion, balance: Balance | None) -> None:
         config = self.request.stations
-        if self.request.home_syringe:
-            with self.condition:
-                if self.stopping:
-                    raise Cancelled("Stopped before syringe homing.")
-            assert (
-                isinstance(motion, LiveMotion)
-                and self.request.expected_start is not None
-            )
-            self.transition(
-                State.HOME_SYRINGE, message="Finding the syringe reference."
-            )
-            motion.home_syringe(self.request.expected_start)
         start = motion.verify(reference=True)
         if self.request.expected_start is not None and not same_position(
             start, self.request.expected_start
@@ -658,6 +770,13 @@ class Run:
                 "Database finalization failed. Inspect and recover the unfinished run.",
             )
         finally:
+            if status == State.COMPLETED and len(self.strokes) >= 2:
+                try:
+                    storage.save_model(self.request.session.session_id)
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    message = f"Measurements saved. No provisional fit saved. {error}"
+            if status != State.COMPLETED and self.request.version:
+                invalidate_syringe_position(self.request.version.connection)
             self.transition(status, message=message or "")
             with self.condition:
                 self.finished = True
@@ -688,7 +807,6 @@ class Worker:
                 request.version,
                 {
                     "steps": steps,
-                    "home_syringe": request.home_syringe,
                     "available_water_g": request.available_water_g,
                     "stations": asdict(request.stations),
                     "start_xyz": request.expected_start,

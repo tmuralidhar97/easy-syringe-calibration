@@ -8,6 +8,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, fields
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,7 +17,7 @@ from src.calibration import CalibrationRecord, CalibrationSession
 from src.config import CALIBRATION
 
 DATA_DIRECTORY = CALIBRATION.data_directory
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _RECORD_COLUMNS = tuple(field.name for field in fields(CalibrationRecord))
 _BOOLEAN_COLUMNS = ("stable", "simulated", "included")
 _WINDOW_COLUMNS = ("initial_stable_readings_g", "final_stable_readings_g")
@@ -234,7 +235,7 @@ _HOMING_SCHEMA = """
         station_version INTEGER REFERENCES station_versions(version),
         firmware_key TEXT NOT NULL,
         operator TEXT NOT NULL,
-        axes TEXT NOT NULL CHECK (axes IN ('XYZ', 'X', 'Y')),
+        axes TEXT NOT NULL CHECK (axes IN ('XYZ', 'X', 'Y', 'syringe')),
         started_at TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'fault')),
         error TEXT,
@@ -393,7 +394,17 @@ def _initialize(connection: sqlite3.Connection, directory: Path) -> None:
         if version == 3:
             for statement in _XYZ_ROUTE_SCHEMA:
                 connection.execute(statement)
-            connection.execute("PRAGMA user_version = 4")
+            version = 4
+        if version == 4:
+            connection.execute(
+                "ALTER TABLE homing_attempts RENAME TO previous_homing_attempts"
+            )
+            connection.execute(_HOMING_SCHEMA)
+            connection.execute(
+                "INSERT INTO homing_attempts SELECT * FROM previous_homing_attempts"
+            )
+            connection.execute("DROP TABLE previous_homing_attempts")
+            connection.execute("PRAGMA user_version = 5")
         elif version != SCHEMA_VERSION:
             raise ValueError(
                 f"Unsupported calibration database schema version {version}."
@@ -627,7 +638,8 @@ def automation_context(session_id: str) -> dict[str, Any] | None:
         }
 
 
-def save_model(session_id: str, source_ids: list[str]) -> str:
+def save_model(session_id: str, source_ids: list[str] | None = None) -> str:
+    """With no explicit sources, save at most one fit for the current measurements."""
     from src.analysis import fit_volume_model, model_to_dict
 
     with _database(write=True) as connection:
@@ -636,7 +648,18 @@ def save_model(session_id: str, source_ids: list[str]) -> str:
             raise ValueError("Archived sessions are read-only.")
         records = _load_records(connection, session_id)
         included_ids = {row["measurement_id"] for row in records if row["included"]}
-        if len(source_ids) != len(included_ids) or set(source_ids) != included_ids:
+        if source_ids is None:
+            for row in connection.execute(
+                "SELECT * FROM calibration_models WHERE session_id = ? ORDER BY rowid DESC",
+                (session_id,),
+            ):
+                if (
+                    set(_model_dict(connection, row)["source_measurement_ids"])
+                    == included_ids
+                ):
+                    return row["model_id"]
+            source_ids = sorted(included_ids)
+        elif len(source_ids) != len(included_ids) or set(source_ids) != included_ids:
             raise ValueError(
                 "The included measurements changed. Refresh the fit before saving."
             )
@@ -669,6 +692,7 @@ def save_model(session_id: str, source_ids: list[str]) -> str:
 def _model_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     model = dict(row)
     hardware = json.loads(model.pop("hardware_json"))
+    accuracy_validation = hardware.pop("accuracy_validation", None)
     source_rows = connection.execute(
         """SELECT measurement_id FROM calibration_model_measurements
         WHERE model_id = ? ORDER BY measurement_id""",
@@ -677,6 +701,7 @@ def _model_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, A
     return {
         **model,
         "hardware_configuration": hardware,
+        "accuracy_validation": accuracy_validation,
         "fit_timestamp": model["created_at"],
         "simulated": bool(model["simulated"]),
         "provisional": model["approval_status"] != "approved",
@@ -703,7 +728,14 @@ def approved_model() -> dict[str, Any] | None:
         return _model_dict(connection, row) if row is not None else None
 
 
-def review_model(model_id: str, reviewer: str, *, approve: bool = False) -> None:
+def review_model(
+    model_id: str,
+    reviewer: str,
+    *,
+    approve: bool = False,
+    validation_session_id: str | None = None,
+    tolerance_ml: float | None = None,
+) -> None:
     reviewer = reviewer.strip()
     if not reviewer:
         raise ValueError("Enter the reviewer name.")
@@ -734,11 +766,12 @@ def review_model(model_id: str, reviewer: str, *, approve: bool = False) -> None
             raise ValueError(
                 "Review requires a completed experimental session with verified hardware."
             )
-        current_ids = {
-            record["measurement_id"]
+        source_records = [
+            record
             for record in _load_records(connection, session.session_id)
             if record["included"]
-        }
+        ]
+        current_ids = {record["measurement_id"] for record in source_records}
         if not current_ids or current_ids != set(model["source_measurement_ids"]):
             raise ValueError(
                 "The source measurements differ from the completed session. Save a new fit."
@@ -748,6 +781,10 @@ def review_model(model_id: str, reviewer: str, *, approve: bool = False) -> None
                 raise ValueError("Validate this model before approving it.")
             if model["approval_status"] == "approved":
                 return
+            if not model["accuracy_validation"]:
+                raise ValueError(
+                    "Validate this model against independent measurements before approving it."
+                )
             if model["approval_status"] == "superseded":
                 raise ValueError(
                     "Save and validate a new version to replace the approved model."
@@ -761,11 +798,84 @@ def review_model(model_id: str, reviewer: str, *, approve: bool = False) -> None
                 approved_at = {_NOW}, approved_by = ? WHERE model_id = ?""",
                 (reviewer, model_id),
             )
-        elif model["validation_status"] == "pending":
+        elif not model["accuracy_validation"]:
+            if not validation_session_id or validation_session_id == session.session_id:
+                raise ValueError("Select an independent accuracy-test session.")
+            if tolerance_ml is None or not isfinite(tolerance_ml) or tolerance_ml <= 0:
+                raise ValueError("Enter a positive acceptance tolerance in mL.")
+            independent = _load_session(connection, validation_session_id)
+            independent_run = connection.execute(
+                "SELECT status FROM automation_runs WHERE session_id = ?",
+                (validation_session_id,),
+            ).fetchone()
+            if (
+                independent.mode != "real"
+                or independent.status != "completed"
+                or independent.leakage_validated is False
+                or independent.balance_profile != session.balance_profile
+                or hardware_configuration(independent)
+                != hardware_configuration(session)
+                or (independent_run and independent_run["status"] != "completed")
+            ):
+                raise ValueError(
+                    "Use a separate completed real session with matching verified hardware."
+                )
+            validation_records = [
+                record
+                for record in _load_records(connection, validation_session_id)
+                if record["included"]
+            ]
+            source_captures = {
+                (record["initial_timestamp"], record["final_timestamp"])
+                for record in source_records
+            }
+            if any(
+                (record["initial_timestamp"], record["final_timestamp"])
+                in source_captures
+                for record in validation_records
+            ):
+                raise ValueError("Accuracy testing must use new balance measurements.")
+            movements = {
+                record["commanded_microsteps"] for record in validation_records
+            }
+            if len(movements) < 2 or not all(
+                model["minimum_microsteps"] <= movement <= model["maximum_microsteps"]
+                for movement in movements
+            ):
+                raise ValueError(
+                    "Use at least two independent displacement settings within the fitted range."
+                )
+            errors = [
+                abs(
+                    model["slope"] * record["commanded_microsteps"]
+                    + model["intercept"]
+                    - record["calculated_volume_ml"]
+                )
+                for record in validation_records
+            ]
+            if not all(isfinite(error) for error in errors):
+                raise ValueError("Independent measurements must give finite errors.")
+            max_error = max(errors)
+            if max_error > tolerance_ml:
+                raise ValueError(
+                    f"Maximum independent error {max_error:.6g} mL exceeds tolerance {tolerance_ml:.6g} mL."
+                )
+            hardware = {
+                **model["hardware_configuration"],
+                "accuracy_validation": {
+                    "session_id": validation_session_id,
+                    "measurement_ids": [
+                        record["measurement_id"] for record in validation_records
+                    ],
+                    "tolerance_ml": tolerance_ml,
+                    "max_error_ml": max_error,
+                    "mean_absolute_error_ml": sum(errors) / len(errors),
+                },
+            }
             connection.execute(
                 f"""UPDATE calibration_models SET validation_status = 'validated',
-                validated_at = {_NOW}, validated_by = ? WHERE model_id = ?""",
-                (reviewer, model_id),
+                validated_at = {_NOW}, validated_by = ?, hardware_json = ? WHERE model_id = ?""",
+                (reviewer, json.dumps(hardware, allow_nan=False), model_id),
             )
 
 

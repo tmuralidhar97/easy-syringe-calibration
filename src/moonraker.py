@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import dist, isclose, isfinite
+from threading import Lock
 from time import monotonic, sleep
 from typing import Self
 from urllib.parse import urlsplit
@@ -12,11 +13,17 @@ from urllib.parse import urlsplit
 import httpx
 
 from src.safety import Move, same_position, validate_move
-from src.stations import XYZ, Stations, XYZRoute
+from src.stations import XYZ, Stations, SyringePreparation, XYZRoute
 from src.syringe import P1_MOTOR_CONFIGURATION, MotorConfiguration
 
 STEPPER = "manual_stepper syringe"
 SYRINGE_HOME_MACRO = "HOME_SYRINGE"
+SYRINGE_HOME_OBJECT = f"gcode_macro {SYRINGE_HOME_MACRO}"
+SYRINGE_HOME_POSITION = 1.0
+# 47 revolutions at 0.5 rev/s takes 94 s before acceleration and retraction.
+SYRINGE_HOMING_READ_TIMEOUT_S = 180
+SYRINGE_HOMING_MODE = "syringe"
+SYRINGE_PREPARATION_MODE = "syringe preparation"
 HOMING_COMMANDS = {"XYZ": "G28", "X": "G28 X", "Y": "G28 Y"}
 HOMING_READ_TIMEOUT_S = {"XYZ": 720, "X": 120, "Y": 120}
 
@@ -91,7 +98,10 @@ class MachineStatus:
     activity: str = "Unknown"
     capture_blockers: tuple[str, ...] = ()
     homing_profile: str | None = None
-    syringe_home_configured: bool = False
+    syringe_home_state: tuple[int, float] | None = None
+    syringe_home_object: str = SYRINGE_HOME_OBJECT
+    homing_origin: XYZ = (0, 0, 0)
+    g90_overridden: bool = False
 
     def verify_capture_frame(self) -> None:
         if self.capture_blockers:
@@ -110,14 +120,148 @@ class MachineStatus:
             raise MotionBusy(
                 "Klipper must report a stationary toolhead outside an active job."
             )
-        if (
-            not self.absolute
-            or not same_position(self.xyz, self.gcode_xyz)
-            or self.speed_factor != 1
-        ):
-            raise MoonrakerError(
-                "Verify absolute coordinates, zero XYZ offsets and 100% feedrate."
+        self.verify_gcode_frame()
+
+    def verify_gcode_frame(self, *, require_absolute: bool = True) -> None:
+        issues = []
+        if require_absolute and not self.absolute:
+            issues.append(
+                "Klipper is in relative XYZ mode. Set absolute mode with G90."
             )
+        if self.homing_origin != (0, 0, 0):
+            issues.append(
+                f"Klipper reports a nonzero XYZ homing origin of {self.homing_origin} mm."
+            )
+        if not same_position(self.xyz, self.gcode_xyz):
+            issues.append(
+                f"G-code XYZ {self.gcode_xyz} mm differs from toolhead XYZ {self.xyz} mm."
+            )
+        if self.speed_factor != 1:
+            issues.append(
+                f"Klipper reports a speed override of {self.speed_factor * 100}%. "
+                "Restore 100% with M220 S100."
+            )
+        if issues:
+            raise MoonrakerError(" ".join(issues))
+
+
+def _syringe_home_state(values: object) -> tuple[int, float] | None:
+    if not isinstance(values, dict):
+        return None
+    homed, position = values.get("homed"), values.get("position")
+    if (
+        type(homed) is not int
+        or homed not in (0, 1)
+        or type(position) not in (int, float)
+        or not isfinite(position)
+    ):
+        return None
+    return homed, float(position)
+
+
+@dataclass(frozen=True)
+class SyringePosition:
+    commanded: float
+    process_id: int
+    firmware_key: str
+    eventtime: float
+    reported: bool
+    home_object: str
+    aspirated: bool = False
+
+    def matches_observation(
+        self,
+        enabled: bool | None,
+        home_state: tuple[int, float] | None,
+        reported_position: float | None,
+    ) -> bool:
+        return (
+            enabled is True
+            and home_state == (1, SYRINGE_HOME_POSITION)
+            and (
+                (reported_position is None and not self.reported)
+                or (
+                    reported_position is not None
+                    and isclose(
+                        reported_position, self.commanded, abs_tol=0.0001, rel_tol=0
+                    )
+                )
+            )
+        )
+
+
+@dataclass(frozen=True)
+class MachineReadout:
+    live_xyz: XYZ
+    homed_axes: str
+    stationary: bool
+    syringe_position: float | None
+
+
+_syringe_positions: dict[str, SyringePosition] = {}
+_syringe_position_lock = Lock()
+
+
+def invalidate_syringe_position(connection: Connection) -> None:
+    with _syringe_position_lock:
+        _syringe_positions.pop(connection.url.rstrip("/"), None)
+
+
+def syringe_tracking_active(connection: Connection) -> bool:
+    with _syringe_position_lock:
+        return connection.url.rstrip("/") in _syringe_positions
+
+
+def record_syringe_position(
+    connection: Connection,
+    status: MachineStatus,
+    commanded: float,
+    *,
+    aspirated: bool = False,
+) -> None:
+    verify_syringe_position(status, commanded)
+    if status.syringe_enabled is True and status.syringe_home_state == (
+        1,
+        SYRINGE_HOME_POSITION,
+    ):
+        with _syringe_position_lock:
+            _syringe_positions[connection.url.rstrip("/")] = SyringePosition(
+                commanded,
+                status.process_id,
+                status.firmware_key,
+                status.eventtime,
+                status.syringe_position is not None,
+                status.syringe_home_object,
+                aspirated,
+            )
+
+
+def known_syringe_position(
+    connection: Connection, status: MachineStatus, *, aspirated_only: bool = False
+) -> float | None:
+    key = connection.url.rstrip("/")
+    with _syringe_position_lock:
+        tracked = _syringe_positions.get(key)
+        if tracked is None:
+            return None
+        if (
+            status.process_id == tracked.process_id
+            and status.eventtime < tracked.eventtime
+        ):
+            return None
+        if (
+            status.state != "ready"
+            or status.process_id != tracked.process_id
+            or status.firmware_key != tracked.firmware_key
+            or not tracked.matches_observation(
+                status.syringe_enabled,
+                status.syringe_home_state,
+                status.syringe_position,
+            )
+        ):
+            _syringe_positions.pop(key, None)
+            return None
+        return tracked.commanded if not aspirated_only or tracked.aspirated else None
 
 
 def _xyz(values) -> XYZ:
@@ -125,6 +269,26 @@ def _xyz(values) -> XYZ:
     if not all(map(isfinite, (x, y, z))):
         raise ValueError("Invalid XYZ response.")
     return x, y, z
+
+
+def _toolhead_idle(status: dict, toolhead: dict, motion: dict) -> bool:
+    return (
+        isclose(motion["live_velocity"], 0.0, abs_tol=1e-9)
+        and toolhead["estimated_print_time"] >= toolhead["print_time"]
+        and status["idle_timeout"]["state"] in ("Idle", "Ready")
+        and status.get("print_stats", {}).get("state") not in ("printing", "paused")
+        and status.get("virtual_sdcard", {}).get("is_active") is not True
+    )
+
+
+def _reported_syringe_position(status: dict) -> float | None:
+    position = status.get(STEPPER, {}).get("position")
+    if position is None:
+        return None
+    position = float(position)
+    if not isfinite(position):
+        raise ValueError("Invalid syringe position.")
+    return position
 
 
 def _capture_blockers(
@@ -188,13 +352,10 @@ def verify_homing_start(
     if not status.idle:
         raise MotionBusy("Klipper must be idle and outside an active or paused job.")
     status.verify_capture_frame()
-    if (
-        not status.absolute
-        or status.speed_factor != 1
-        or not same_position(status.xyz, status.gcode_xyz)
-    ):
+    status.verify_gcode_frame(require_absolute=False)
+    if not status.absolute and status.g90_overridden:
         raise MoonrakerError(
-            "Homing requires absolute coordinates, zero XYZ offsets and 100% feedrate."
+            "Klipper is in relative XYZ mode and G90 is overridden. Review the G90 macro before automatic homing."
         )
     if axes != "XYZ" and (
         not (set("xyz") - {axes.lower()}).issubset(status.homed_axes)
@@ -218,6 +379,7 @@ class Moonraker:
         transport: httpx.BaseTransport | None = None,
     ):
         connection.validate()
+        self.connection = connection
         self._http = httpx.Client(
             base_url=connection.url,
             timeout=connection.timeout_s,
@@ -266,11 +428,11 @@ class Moonraker:
         except MoonrakerError as error:
             if isinstance(error.__cause__, httpx.TimeoutException):
                 raise MoonrakerError(
-                    "Moonraker timed out. Check the printer connection or increase Request timeout in Station setup."
+                    "Moonraker timed out. Check the printer connection or increase Request timeout in Settings."
                 ) from error.__cause__
             if isinstance(error.__cause__, httpx.TransportError):
                 raise MoonrakerError(
-                    "Moonraker is unreachable. Check the printer and the URL in Station setup."
+                    "Moonraker is unreachable. Check the printer and the URL in Settings."
                 ) from error.__cause__
             raise
         try:
@@ -287,9 +449,83 @@ class Moonraker:
         result.verify_capture_frame()
         return result
 
+    def live_readout(self, *, observe_syringe: bool) -> MachineReadout | None:
+        key = self.connection.url.rstrip("/")
+        with _syringe_position_lock:
+            tracked = _syringe_positions.get(key) if observe_syringe else None
+        objects = {
+            "webhooks": ["state"],
+            "toolhead": ["homed_axes"],
+            "motion_report": ["live_position"],
+        }
+        if tracked is not None:
+            objects["toolhead"] += ["position", "print_time", "estimated_print_time"]
+            objects["motion_report"].append("live_velocity")
+            objects.update(
+                {
+                    "idle_timeout": ["state"],
+                    "print_stats": ["state"],
+                    "virtual_sdcard": ["is_active"],
+                    "stepper_enable": ["steppers"],
+                    STEPPER: ["position"],
+                    tracked.home_object: ["homed", "position"],
+                }
+            )
+        try:
+            result = self._request(
+                "POST", "/printer/objects/query", json={"objects": objects}
+            )
+            status = result["status"]
+            ready = status["webhooks"]["state"] == "ready"
+            toolhead = status["toolhead"]
+            motion = status["motion_report"]
+            homed_axes = toolhead["homed_axes"]
+            if not isinstance(homed_axes, str):
+                raise TypeError("Invalid homed axes response.")
+            live_xyz = _xyz(motion["live_position"])
+            stationary = False
+            position = None
+            if tracked is not None:
+                eventtime = float(result["eventtime"])
+                if not isfinite(eventtime):
+                    raise ValueError("Invalid Klipper event time.")
+                stationary = _toolhead_idle(status, toolhead, motion) and same_position(
+                    live_xyz, _xyz(toolhead["position"])
+                )
+                valid = ready and tracked.matches_observation(
+                    status.get("stepper_enable", {}).get("steppers", {}).get(STEPPER),
+                    _syringe_home_state(status.get(tracked.home_object)),
+                    _reported_syringe_position(status),
+                )
+                with _syringe_position_lock:
+                    if _syringe_positions.get(key) is tracked:
+                        if valid and eventtime >= tracked.eventtime:
+                            position = tracked.commanded
+                        else:
+                            _syringe_positions.pop(key, None)
+            return (
+                MachineReadout(live_xyz, homed_axes, stationary, position)
+                if ready
+                else None
+            )
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            MoonrakerError,
+        ) as error:
+            with _syringe_position_lock:
+                if tracked is not None and _syringe_positions.get(key) is tracked:
+                    _syringe_positions.pop(key, None)
+            raise MoonrakerError(
+                "Klipper did not report usable live position data."
+            ) from error
+
     def machine_status(self) -> MachineStatus:
         info = self.readiness()
         if info.get("state") != "ready":
+            invalidate_syringe_position(self.connection)
             raise MoonrakerError(
                 f"Klipper {info.get('state')}: {info.get('state_message', '')}"
             )
@@ -325,6 +561,16 @@ class Moonraker:
         ):
             if optional in available:
                 objects[optional] = None
+        home_object = next(
+            (
+                name
+                for name in available
+                if isinstance(name, str) and name.lower() == SYRINGE_HOME_OBJECT.lower()
+            ),
+            None,
+        )
+        if home_object is not None:
+            objects[home_object] = None
         result = self._request(
             "POST", "/printer/objects/query", json={"objects": objects}
         )
@@ -341,24 +587,8 @@ class Moonraker:
                 section.lower(): options
                 for section, options in config["config"].items()
             }
-            idle_state = status["idle_timeout"]["state"]
             job_state = status.get("print_stats", {}).get("state")
-            active_job = (
-                job_state in ("printing", "paused")
-                or status.get("virtual_sdcard", {}).get("is_active") is True
-            )
-            idle = (
-                # Klipper interpolation can leave a rounding residual at rest.
-                isclose(motion["live_velocity"], 0.0, abs_tol=1e-9)
-                and toolhead["estimated_print_time"] >= toolhead["print_time"]
-                and idle_state in ("Idle", "Ready")
-                and not active_job
-            )
-            stepper_position = status.get(STEPPER, {}).get("position")
-            if stepper_position is not None:
-                stepper_position = float(stepper_position)
-                if not isfinite(stepper_position):
-                    raise ValueError("Invalid syringe position.")
+            idle = _toolhead_idle(status, toolhead, motion)
             identity = {
                 key: info[key]
                 for key in ("hostname", "software_version", "config_file")
@@ -368,7 +598,7 @@ class Moonraker:
             fingerprint = hashlib.sha256(
                 json.dumps(identity, sort_keys=True).encode()
             ).hexdigest()
-            return MachineStatus(
+            machine = MachineStatus(
                 state=status["webhooks"]["state"],
                 message=status["webhooks"]["state_message"],
                 homed_axes=toolhead["homed_axes"],
@@ -378,10 +608,9 @@ class Moonraker:
                 min_xyz=_xyz(toolhead["axis_minimum"]),
                 max_xyz=_xyz(toolhead["axis_maximum"]),
                 idle=idle,
-                absolute=gcode["absolute_coordinates"] is True
-                and _xyz(gcode["homing_origin"]) == (0, 0, 0),
-                speed_factor=gcode["speed_factor"],
-                syringe_position=stepper_position,
+                absolute=gcode["absolute_coordinates"] is True,
+                speed_factor=float(gcode["speed_factor"]),
+                syringe_position=_reported_syringe_position(status),
                 syringe_enabled=status.get("stepper_enable", {})
                 .get("steppers", {})
                 .get(STEPPER),
@@ -397,11 +626,18 @@ class Moonraker:
                     status, sections, "bed_mesh" in available or "bed_mesh" in sections
                 ),
                 homing_profile=_homing_profile(sections, config["settings"]),
-                syringe_home_configured=(
-                    bool(sections.get(STEPPER, {}).get("endstop_pin"))
-                    and f"gcode_macro {SYRINGE_HOME_MACRO.lower()}" in sections
+                syringe_home_state=(
+                    _syringe_home_state(status.get(home_object))
+                    if home_object is not None
+                    and sections.get(STEPPER, {}).get("endstop_pin")
+                    else None
                 ),
+                syringe_home_object=home_object or SYRINGE_HOME_OBJECT,
+                homing_origin=_xyz(gcode["homing_origin"]),
+                g90_overridden="gcode_macro g90" in sections,
             )
+            known_syringe_position(self.connection, machine)
+            return machine
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise MoonrakerError(
                 "Klipper status lacks compatible position or configuration data."
@@ -435,7 +671,10 @@ class Moonraker:
         timeout = httpx.Timeout(
             self.timeout_s, read=max(self.timeout_s, HOMING_READ_TIMEOUT_S[axes])
         )
-        self._move_and_wait(HOMING_COMMANDS[axes], timeout=timeout)
+        command = HOMING_COMMANDS[axes]
+        if not before.absolute:
+            command = f"G90\n{command}"
+        self._move_and_wait(command, timeout=timeout)
         if on_verify:
             on_verify()
         deadline = monotonic() + self.timeout_s
@@ -485,20 +724,56 @@ class Moonraker:
         timeout = httpx.Timeout(self.timeout_s, read=travel_time + self.timeout_s)
         self._move_and_wait(f"G1 {coordinates} F{move.speed * 60:.9f}", timeout=timeout)
 
-    def home_syringe(self, before: MachineStatus, reference: float) -> None:
+    def home_syringe(
+        self, before: MachineStatus, *, on_verify: Callable[[], None] | None = None
+    ) -> MachineStatus:
+        invalidate_syringe_position(self.connection)
         verify_syringe_homing_setup(before)
-        before.verify_stationary()
-        if not isfinite(reference):
-            raise ValueError("The syringe controller reference must be finite.")
-        if self._syringe_endstop() not in ("open", "TRIGGERED"):
+        switch = self._syringe_endstop()
+        if switch == "triggered":
+            raise MoonrakerError(
+                "Syringe limit switch is already triggered. Inspect it."
+            )
+        if switch != "open":
             raise MoonrakerError("Moonraker did not report the syringe limit switch.")
-        timeout = httpx.Timeout(self.timeout_s, read=max(self.timeout_s, 120))
-        self._move_and_wait(
-            f"{SYRINGE_HOME_MACRO} REFERENCE={reference:.9f}", timeout=timeout
+        timeout = httpx.Timeout(
+            self.timeout_s, read=max(self.timeout_s, SYRINGE_HOMING_READ_TIMEOUT_S)
         )
+        self._move_and_wait(SYRINGE_HOME_MACRO, timeout=timeout)
+        if on_verify:
+            on_verify()
+        deadline = monotonic() + self.timeout_s
         try:
-            if self._syringe_endstop() != "TRIGGERED":
-                raise MoonrakerError("The syringe limit switch is open after homing.")
+            while True:
+                after = self.machine_status()
+                if (
+                    after.state != "ready"
+                    or after.process_id != before.process_id
+                    or after.firmware_key != before.firmware_key
+                    or after.eventtime <= before.eventtime
+                ):
+                    raise MoonrakerError(
+                        "Klipper changed state, restarted or reported stale state after homing."
+                    )
+                after.verify_capture_frame()
+                if after.idle and same_position(after.xyz, after.live_xyz):
+                    break
+                if monotonic() >= deadline:
+                    raise MotionBusy(
+                        "Klipper did not become idle after syringe homing."
+                    )
+                sleep(0.1)
+            if self._syringe_endstop() != "open":
+                raise MoonrakerError(
+                    "Syringe limit switch did not report open after homing."
+                )
+            if after.syringe_home_state != (1, SYRINGE_HOME_POSITION):
+                raise MoonrakerError(
+                    "HOME_SYRINGE did not confirm homed = 1 at position 1.0."
+                )
+            verify_syringe_position(after, SYRINGE_HOME_POSITION)
+            record_syringe_position(self.connection, after, SYRINGE_HOME_POSITION)
+            return after
         except MoonrakerError as error:
             raise UncertainMotion(
                 f"Could not verify syringe homing. {error}"
@@ -506,7 +781,83 @@ class Moonraker:
 
     def _syringe_endstop(self) -> str | None:
         endstops = self._read_object("/printer/query_endstops/status")
-        return endstops.get(STEPPER, endstops.get("syringe"))
+        state = endstops.get(STEPPER, endstops.get("syringe"))
+        return state.strip().casefold() if isinstance(state, str) else None
+
+    def prepare_syringe(
+        self, before: MachineStatus, config: Stations | SyringePreparation
+    ) -> MachineStatus:
+        start = verify_syringe_preparation(self.connection, config, before)
+        if self._syringe_endstop() != "open":
+            invalidate_syringe_position(self.connection)
+            raise MoonrakerError(
+                "The syringe endstop must report OPEN before preparation."
+            )
+        target = config.controller_reference
+        if target == start:
+            return before
+        travel_time = abs(target - start) / config.preparation_speed
+        ramp_time = config.preparation_speed / config.preparation_acceleration
+        if not isfinite(travel_time + ramp_time):
+            raise ValueError(
+                "The preparation speed and acceleration produce an invalid move duration."
+            )
+        timeout = httpx.Timeout(
+            self.timeout_s, read=self.timeout_s + travel_time + ramp_time
+        )
+        self._command_syringe(
+            target,
+            config.preparation_speed,
+            config.preparation_acceleration,
+            timeout=timeout,
+        )
+        try:
+            deadline = monotonic() + self.timeout_s
+            while True:
+                after = self.machine_status()
+                if (
+                    after.state != "ready"
+                    or after.process_id != before.process_id
+                    or after.firmware_key != before.firmware_key
+                    or after.eventtime <= before.eventtime
+                    or not same_position(after.xyz, before.xyz)
+                ):
+                    raise MoonrakerError(
+                        "Klipper or the toolhead changed during preparation."
+                    )
+                after.verify_capture_frame()
+                if after.idle and same_position(after.xyz, after.live_xyz):
+                    break
+                if monotonic() >= deadline:
+                    raise MotionBusy("Klipper did not become idle after preparation.")
+                sleep(0.1)
+            if (
+                after.syringe_enabled is not True
+                or after.syringe_home_state != (1, SYRINGE_HOME_POSITION)
+                or (
+                    before.syringe_position is not None
+                    and after.syringe_position is None
+                )
+                or self._syringe_endstop() != "open"
+            ):
+                raise MoonrakerError(
+                    "Syringe homing, motor state, position telemetry or endstop could not be verified."
+                )
+            record_syringe_position(self.connection, after, target)
+            return after
+        except MoonrakerError as error:
+            raise UncertainMotion(
+                f"Could not verify syringe preparation. {error}"
+            ) from error
+
+    def _command_syringe(
+        self, target: float, speed: float, accel: float, **options
+    ) -> None:
+        invalidate_syringe_position(self.connection)
+        self._move_and_wait(
+            f"MANUAL_STEPPER STEPPER=syringe MOVE={target:.9f} SPEED={speed:.9f} ACCEL={accel:.9f} SYNC=1",
+            **options,
+        )
 
     def move_syringe(
         self, config: Stations, target: float, *, aspiration: bool
@@ -530,9 +881,13 @@ class Moonraker:
             if aspiration
             else config.dispensing_acceleration
         )
-        self._move_and_wait(
-            f"MANUAL_STEPPER STEPPER=syringe MOVE={target:.9f} SPEED={speed:.9f} ACCEL={accel:.9f} SYNC=1"
-        )
+        duration = (
+            config.syringe_reference - config.syringe_minimum
+        ) / speed + speed / accel
+        if not isfinite(duration):
+            raise ValueError("The configured stroke has an invalid move duration.")
+        timeout = httpx.Timeout(self.timeout_s, read=self.timeout_s + duration)
+        self._command_syringe(target, speed, accel, timeout=timeout)
 
 
 def verify_xyz_configuration(
@@ -574,6 +929,12 @@ def verify_xyz_configuration(
 
 def verify_configuration(config: Stations, status: MachineStatus) -> MotorConfiguration:
     verify_xyz_configuration(config, status)
+    return verify_syringe_configuration(config, status)
+
+
+def verify_syringe_configuration(
+    config: Stations | SyringePreparation, status: MachineStatus
+) -> MotorConfiguration:
     try:
         motor = MotorConfiguration.from_klipper(status.syringe_settings)
     except ValueError as error:
@@ -602,10 +963,55 @@ def verify_configuration(config: Stations, status: MachineStatus) -> MotorConfig
 
 
 def verify_syringe_homing_setup(status: MachineStatus) -> None:
-    if not status.syringe_home_configured:
+    status.verify_capture_frame()
+    if (
+        status.state != "ready"
+        or not status.idle
+        or not same_position(status.xyz, status.live_xyz)
+    ):
+        raise MotionBusy("Klipper must be ready and idle before syringe homing.")
+    if status.syringe_home_state is None:
         raise MoonrakerError(
-            "Configure the syringe limit switch and HOME_SYRINGE macro in Klipper first."
+            "Configure the syringe limit switch and the P1 HOME_SYRINGE macro "
+            "with homed and position variables in Klipper first."
         )
+
+
+def verify_preparation_limits(config: Stations | SyringePreparation) -> None:
+    config.validate()
+    lower = (
+        config.controller_reference + config.syringe_minimum - config.syringe_reference
+    )
+    upper = (
+        config.controller_reference + config.syringe_maximum - config.syringe_reference
+    )
+    if (
+        not all(map(isfinite, (lower, upper)))
+        or lower <= 0
+        or not lower <= SYRINGE_HOME_POSITION <= upper
+    ):
+        raise ValueError(
+            "The validated loaded limits must include the 1.0 mm retract position and stay above the switch at 0."
+        )
+
+
+def verify_syringe_preparation(
+    connection: Connection, config: Stations | SyringePreparation, status: MachineStatus
+) -> float:
+    verify_syringe_homing_setup(status)
+    verify_syringe_configuration(config, status)
+    verify_preparation_limits(config)
+    position = known_syringe_position(connection, status)
+    if position is None:
+        raise MoonrakerError(
+            "Syringe position is uncertain. Home the syringe before preparing it."
+        )
+    physical = config.syringe_reference + position - config.controller_reference
+    if not config.syringe_minimum <= physical <= config.syringe_maximum:
+        raise MoonrakerError(
+            "The current syringe position falls outside the validated loaded limits."
+        )
+    return position
 
 
 def verify_syringe_position(status: MachineStatus, expected: float) -> None:

@@ -54,6 +54,33 @@ def test_session_and_measurements_round_trip_sqlite(tmp_path, monkeypatch):
     assert not list(tmp_path.rglob("*.csv"))
 
 
+def test_v4_homing_migration_preserves_outstanding_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    with closing(sqlite3.connect(tmp_path / "calibration.db")) as db, db:
+        for statement in (
+            *storage._SCHEMA,
+            *storage._AUTOMATION_SCHEMA,
+            storage._HOMING_SCHEMA.replace(", 'syringe'", ""),
+            *storage._XYZ_ROUTE_SCHEMA,
+        ):
+            db.execute(statement)
+        db.execute(
+            """INSERT INTO homing_attempts
+            (attempt_id, moonraker_url, firmware_key, operator, axes, started_at, status, error)
+            VALUES (5, 'http://mock-p1:7125', 'fixture', 'Operator', 'X', '2026-12-01',
+                    'fault', 'Interrupted XYZ move')"""
+        )
+        db.execute("PRAGMA user_version = 4")
+    with storage._database(write=True) as db:
+        attempt = storage._unresolved_homing(db)
+        assert (attempt["attempt_id"], attempt["axes"], attempt["error"]) == (
+            5,
+            "X",
+            "Interrupted XYZ move",
+        )
+        db.execute("UPDATE homing_attempts SET axes = 'syringe' WHERE attempt_id = 5")
+
+
 def test_exclusion_requires_reason_and_keeps_measurement(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     session = create_session(name="exclusion test")
@@ -94,10 +121,10 @@ def test_exclusion_requires_reason_and_keeps_measurement(tmp_path, monkeypatch):
     )
 
 
-def _record(session, movement=100, *, repetition=1, offset=0):
+def _record(session, movement=100, *, repetition=1, offset=0, mass_delta=0.0):
     timestamp = datetime(2026, 12, 1, tzinfo=UTC) + timedelta(seconds=offset)
     simulated = session.mode == "simulation"
-    final_mass = 20 + movement * 0.0005
+    final_mass = 20 + movement * 0.0005 + mass_delta
     return create_measurement_record(
         session,
         movement=movement,
@@ -213,12 +240,30 @@ def test_model_versions_review_and_backup(tmp_path, monkeypatch):
         storage.review_model(first_model, "Reviewer")
     with pytest.raises(ValueError, match="Validate"):
         storage.review_model(second_model, "Reviewer", approve=True)
-    storage.review_model(second_model, "Reviewer")
+    with pytest.raises(ValueError, match="independent accuracy-test session"):
+        storage.review_model(second_model, "Reviewer")
+    independent = create_session(name="Independent accuracy check")
+    storage.create_session(independent)
+    for movement in (100, 200):
+        storage.append_record(
+            independent.session_id,
+            _record(independent, movement, offset=movement, mass_delta=0.0005),
+        )
+    storage.set_session_status(independent.session_id, "completed")
+    with pytest.raises(ValueError, match="exceeds tolerance"):
+        storage.review_model(
+            second_model,
+            "Reviewer",
+            validation_session_id=independent.session_id,
+            tolerance_ml=0.0001,
+        )
+    evidence = {"validation_session_id": independent.session_id, "tolerance_ml": 0.001}
+    storage.review_model(second_model, "Reviewer", **evidence)
     assert storage.approved_model() is None
     storage.review_model(second_model, "Approver", approve=True)
     assert storage.approved_model()["model_id"] == second_model
     replacement = storage.save_model(session.session_id, final_ids)
-    storage.review_model(replacement, "Reviewer")
+    storage.review_model(replacement, "Reviewer", **evidence)
     storage.review_model(replacement, "Approver", approve=True)
     models = {
         model["model_id"]: model for model in storage.list_models(session.session_id)
@@ -230,6 +275,7 @@ def test_model_versions_review_and_backup(tmp_path, monkeypatch):
     assert approved == storage.approved_model()
     assert set(approved["source_measurement_ids"]) == set(final_ids)
     assert approved["validation_status"] == "validated"
+    assert approved["accuracy_validation"]["session_id"] == independent.session_id
     assert approved["r_squared"] == pytest.approx(1.0)
     assert approved["rmse"] == pytest.approx(0.0, abs=1e-12)
     assert approved["minimum_microsteps"] == 100
@@ -241,7 +287,7 @@ def test_model_versions_review_and_backup(tmp_path, monkeypatch):
     with closing(sqlite3.connect(backup)) as restored:
         assert restored.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert not restored.execute("PRAGMA foreign_key_check").fetchall()
-        assert restored.execute("SELECT COUNT(*) FROM measurements").fetchone() == (3,)
+        assert restored.execute("SELECT COUNT(*) FROM measurements").fetchone() == (5,)
         assert restored.execute(
             "SELECT model_id FROM calibration_models WHERE approval_status = 'approved'"
         ).fetchone() == (replacement,)

@@ -23,17 +23,26 @@ def mock_motor_configuration(monkeypatch, configuration):
         "src.moonraker.Moonraker.syringe_motor_configuration",
         lambda client: configuration[0],
     )
+    monkeypatch.setattr(
+        "src.machine_control_ui.Moonraker.live_readout", lambda *args, **kwargs: None
+    )
 
 
 def test_real_session_stores_the_live_motor_configuration(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     mock_motor_configuration(monkeypatch, [MotorConfiguration(400, 32, 2.0)])
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
+    app.session_state["calibration_tab"] = "Settings"
+    app.run()
     app.button(key="refresh_motor_configuration").click().run()
     assert not app.exception
     assert any(
         "12,800 microsteps/revolution" in caption.value for caption in app.caption
     )
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     assert not any(
         widget.key == "new_session_microsteps" for widget in app.number_input
     )
@@ -47,7 +56,9 @@ def test_real_session_stores_the_live_motor_configuration(tmp_path, monkeypatch)
 
 def test_real_session_requires_motor_configuration(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     next(
         button for button in app.button if button.label == "Create session"
     ).click().run()
@@ -85,7 +96,9 @@ def test_real_balance_connection_can_be_reused_after_browser_reload(
         return serial_connection
 
     monkeypatch.setattr("src.balance.serial.Serial", open_serial)
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     with HardwareLease():
         app.button(key="connect_balance").click().run()
         message = " ".join(error.value for error in app.error)
@@ -96,7 +109,9 @@ def test_real_balance_connection_can_be_reused_after_browser_reload(
     app.button(key="capture_initial").click().run()
     assert not app.exception
     assert not app.button(key="capture_final").disabled
-    reopened = AppTest.from_file(str(APP_PATH)).run()
+    reopened = AppTest.from_file(str(APP_PATH))
+    reopened.session_state["calibration_tab"] = "Manual Control"
+    reopened.run()
     assert not reopened.exception
     assert not any(button.key == "connect_balance" for button in reopened.button)
     reopened.button(key="read_weight").click().run()
@@ -125,16 +140,36 @@ def test_automated_live_controls_require_station_setup_without_a_manual_session(
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     app = AppTest.from_file(str(APP_PATH), default_timeout=10)
-    app.session_state["calibration_tab"] = "Automated"
+    app.session_state["calibration_tab"] = "Manual Control"
     app.run()
     assert not app.exception
-    assert not any(toggle.key == "auto_sim" for toggle in app.toggle)
-    assert "Simulation" not in app.selectbox(key="auto_kind").options
-    app.selectbox(key="auto_kind").select("wet_trial").run()
+    assert [tab.label for tab in app.tabs] == [
+        "Calibration",
+        "Manual Control",
+        "Results & History",
+        "Settings",
+    ]
+    assert not any(
+        widget.key in ("auto_kind", "calibration_kind") for widget in app.selectbox
+    )
+    assert not any(widget.key == "auto_start" for widget in app.button)
+    assert not app.button(key="xyz_collect").disabled
+    assert not app.button(key="xyz_weigh").disabled
+    app.session_state["calibration_tab"] = "Calibration"
+    app.run()
     assert not app.exception
     assert app.button(key="auto_preview_button").disabled
     assert app.button(key="auto_start").disabled
     assert not storage.list_sessions()
+    mock_motor_configuration(monkeypatch, [MotorConfiguration(200, 16, 1.0)])
+    app.session_state["calibration_machine"] = True
+    app.run()
+    assert not app.exception
+    assert app.button(key="machine_home_xyz").label == "Home XYZ"
+    assert app.button(key="machine_home_syringe").label == "Home Syringe"
+    assert app.button(key="machine_prepare_syringe").label == "Prepare Syringe"
+    assert app.button(key="machine_prepare_syringe").disabled
+    assert not any(button.key == "machine_home_x" for button in app.button)
 
 
 def test_station_configuration_starts_without_physical_coordinates(
@@ -142,12 +177,19 @@ def test_station_configuration_starts_without_physical_coordinates(
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     app = AppTest.from_file(str(APP_PATH))
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Settings"
     app.run()
     assert not app.exception
     assert app.number_input(key="station_new_water_x").value is None
     assert app.number_input(key="station_new_travel_z").value is None
     assert not app.button(key="stations_validate").disabled
+    assert not any(button.key == "stations_validate_xyz" for button in app.button)
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
+    assert not app.button(key="xyz_collect").disabled
+    assert not app.button(key="xyz_weigh").disabled
+    app.button(key="xyz_collect").click().run()
+    assert any("Save the station coordinates" in alert.value for alert in app.error)
 
 
 def test_offline_station_draft_survives_restart_and_lists_validation_issues(
@@ -160,7 +202,7 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
 
     monkeypatch.setattr("src.automation_ui._status", unexpected_connection)
     app = AppTest.from_file(str(APP_PATH))
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Settings"
     app.run()
     values = {
         "water_x": 110.0,
@@ -190,7 +232,7 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
     assert saved.connection.url == ""
 
     reopened = AppTest.from_file(str(APP_PATH))
-    reopened.session_state["calibration_tab"] = "Station setup"
+    reopened.session_state["calibration_tab"] = "Settings"
     reopened.run()
     assert not reopened.exception
     for field, value in values.items():
@@ -204,26 +246,28 @@ def test_offline_station_draft_survives_restart_and_lists_validation_issues(
     reopened.button(key="stations_validate").click().run()
     assert not reopened.exception
     errors = " ".join(alert.value for alert in reopened.error)
-    assert "Physical syringe reference (mm) is required." in errors
+    assert "Physical dispensing reference (mm) is required." in errors
     assert "Aspiration speed (mm/s) must be positive." in errors
-    assert "Confirm that you verified the fixture" in errors
+    assert "Confirm the physical checks before validating." in errors
     assert current_stations() == saved
 
-    reopened.session_state["calibration_tab"] = "Automated"
-    reopened.session_state["auto_kind"] = "wet_trial"
+    reopened.session_state["calibration_tab"] = "Calibration"
     reopened.run()
     assert not reopened.exception
-    assert reopened.button(key="auto_start").label == "Collect to dispense"
+    assert reopened.button(key="auto_start").label == "Start Calibration"
     assert reopened.button(key="auto_start").disabled
-    assert any(
-        "Collect at (110.00, 233.00, 210.00)" in caption.value
-        and "Dispense at (310.00, 233.00, 283.00)" in caption.value
-        for caption in reopened.caption
+    assert (
+        reopened.number_input(key="auto_displacement_wet_trial").label
+        == "Plunger displacement (mm)"
     )
 
 
 def test_station_display_formats_do_not_round_saved_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    monkeypatch.setattr(
+        "src.machine_control_ui.Moonraker.live_readout",
+        lambda client, *, observe_syringe: None,
+    )
     config = replace(
         SIMULATION_STATIONS,
         source=replace(SIMULATION_STATIONS.source, x=10.123456789),
@@ -235,7 +279,7 @@ def test_station_display_formats_do_not_round_saved_settings(tmp_path, monkeypat
     )
     revision = save_stations(config, Connection("http://mock-p1:7125"), None)
     app = AppTest.from_file(str(APP_PATH))
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Settings"
     app.run()
     assert not app.exception
     for field, raw_value, display_format in (
@@ -258,7 +302,9 @@ def test_app_renders_and_creates_session(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     mock_motor_configuration(monkeypatch, [MotorConfiguration(200, 16, 1.0)])
 
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
 
     assert not app.exception
     app.text_input(key="new_session_name").set_value("AppTest session")
@@ -286,11 +332,13 @@ def test_app_analysis_saves_model_with_calibration_metadata(tmp_path, monkeypatc
         )
         storage.append_record(session.session_id, record)
 
-    app = AppTest.from_file(str(APP_PATH)).run()
-
-    assert not app.exception
-    app.button(key="save_model").click()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Results & History"
     app.run()
+    reopened = AppTest.from_file(str(APP_PATH))
+    reopened.session_state["calibration_tab"] = "Results & History"
+    reopened.run()
+    assert not reopened.exception
 
     assert not app.exception
     (model,) = storage.list_models(session.session_id)
@@ -299,7 +347,9 @@ def test_app_analysis_saves_model_with_calibration_metadata(tmp_path, monkeypatc
     assert model["hardware_configuration"]["microsteps_per_full_step"] == 16
     assert model["approval_status"] == "unapproved"
     assert not (tmp_path / session.session_id).exists()
-    table = app.dataframe[0]
+    table = next(
+        table for table in app.dataframe if "Net water mass (mg)" in table.value
+    )
     columns = json.loads(table.proto.columns)
     assert columns["Net water mass (mg)"]["type_config"]["format"] == "%.1f"
     assert columns["Calculated volume (mL)"]["type_config"]["format"] == "%.4f"
@@ -320,7 +370,9 @@ def test_saved_simulated_trial_is_visible_in_history(tmp_path, monkeypatch):
         final=MassMeasurement(20.1, timestamp, True, True),
     )
     storage.append_record(session.session_id, record)
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     assert not app.exception
     assert not any(widget.key == "simulated_mass_g" for widget in app.number_input)
     assert app.button(key="connect_balance")
@@ -328,7 +380,7 @@ def test_saved_simulated_trial_is_visible_in_history(tmp_path, monkeypatch):
     assert app.button(key="save_measurement").disabled
 
     reopened = AppTest.from_file(str(APP_PATH))
-    reopened.session_state["calibration_tab"] = "History"
+    reopened.session_state["calibration_tab"] = "Results & History"
     reopened.run()
     assert not reopened.exception
     assert reopened.selectbox(key="history_session").value == session.session_id
@@ -346,7 +398,9 @@ def test_simulation_uses_custom_motor_settings_without_moonraker(tmp_path, monke
     monkeypatch.setattr(
         "src.moonraker.Moonraker.syringe_motor_configuration", unexpected
     )
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     app.selectbox(key="new_session_mode").select("simulation").run()
     app.number_input(key="new_session_microsteps").set_value(32)
     next(
@@ -370,11 +424,11 @@ def test_history_reopens_saved_fit_and_compares_compatible_sessions(
     reference = create_session(name="Reference", syringe_id="P1-01")
     compatible = create_session(name="Follow-up", syringe_id="P1-01")
     incompatible = create_session(name="Other syringe", syringe_id="P1-02")
-    for session in (reference, compatible, incompatible):
+    for day, session in enumerate((reference, compatible, incompatible), start=1):
         storage.create_session(session)
         source_ids = []
         for movement in (100, 200):
-            time = datetime(2026, 12, 1, tzinfo=UTC) + timedelta(seconds=movement)
+            time = datetime(2026, 12, day, tzinfo=UTC) + timedelta(seconds=movement)
             record = create_measurement_record(
                 session,
                 movement=movement,
@@ -387,10 +441,11 @@ def test_history_reopens_saved_fit_and_compares_compatible_sessions(
             source_ids.append(record.measurement_id)
         if session == reference:
             model_id = storage.save_model(session.session_id, source_ids)
+        if session in (reference, compatible):
             storage.set_session_status(session.session_id, "completed")
 
     app = AppTest.from_file(str(APP_PATH))
-    app.session_state["calibration_tab"] = "History"
+    app.session_state["calibration_tab"] = "Results & History"
     app.run()
     app.selectbox(key="history_session").set_value(reference.session_id).run()
     app.selectbox(key=f"history_model_{reference.session_id}").set_value(model_id).run()
@@ -404,8 +459,18 @@ def test_history_reopens_saved_fit_and_compares_compatible_sessions(
         app.button(key=f"FormSubmitter:review_{model_id}-{label}").click().run()
         assert not app.exception
 
-    review("Record experimental validation")
-    review("Approve as production model")
+    next(
+        widget
+        for widget in app.selectbox
+        if widget.label == "Independent accuracy-test session"
+    ).set_value(compatible.session_id)
+    next(
+        widget
+        for widget in app.number_input
+        if widget.label == "Maximum acceptable volume error (mL)"
+    ).set_value(0.001)
+    review("Check independent accuracy")
+    review("Approve production model")
     assert any("Approved production model" in message.value for message in app.success)
     assert storage.approved_model()["model_id"] == model_id
 

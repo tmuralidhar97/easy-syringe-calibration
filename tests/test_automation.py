@@ -14,7 +14,12 @@ from src.automation import Request, SimulatedMotion, State, Worker, preview
 from src.balance import SimulatedBalance
 from src.calibration import create_session
 from src.hardware_access import HardwareLease
-from src.moonraker import Connection, MachineStatus, UncertainMotion
+from src.moonraker import (
+    Connection,
+    MachineStatus,
+    UncertainMotion,
+    record_syringe_position,
+)
 from src.safety import Move, plan_station, validate_move
 from src.stations import SIMULATION_STATIONS as FIXTURE
 from src.stations import StationDraft
@@ -75,6 +80,7 @@ def fixture_revision():
         None,
         firmware_key="config",
         validated_by="Operator",
+        loaded_syringe_validated=True,
     )
     return repository.current_stations()
 
@@ -131,7 +137,7 @@ def test_incomplete_draft_cannot_be_validated_or_open_hardware(monkeypatch):
     saved = repository.current_stations()
     assert saved.draft == draft
     assert saved.firmware_key is None
-    with pytest.raises(ValueError, match="Physical syringe reference"):
+    with pytest.raises(ValueError, match="Physical dispensing reference"):
         repository.save_stations(
             draft, connection, revision, firmware_key="config", validated_by="Operator"
         )
@@ -378,6 +384,7 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
         None,
         firmware_key="config",
         validated_by="Operator",
+        loaded_syringe_validated=True,
     )
     revision = repository.current_stations()
     for kind in ("water_move", "balance_move", "dry_syringe"):
@@ -397,6 +404,7 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
         speed_factor=1.0,
         syringe_position=0,
         syringe_enabled=True,
+        syringe_home_state=(1, 1.0),
         firmware_key="config",
         process_id=1,
         eventtime=1.0,
@@ -424,27 +432,30 @@ def test_collect_to_dispense_visits_saved_stations_without_a_separate_preview(
     monkeypatch.setattr(automation, "_hardware", fake_hardware)
     monkeypatch.setattr("src.automation_ui.worker", worker)
     monkeypatch.setattr("src.automation_ui._status", lambda *args: status)
+    record_syringe_position(revision.connection, status, config.controller_reference)
     app = AppTest.from_file(
         str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
     )
-    app.session_state["calibration_tab"] = "Automated"
-    app.session_state["auto_kind"] = "wet_trial"
+    app.session_state["calibration_tab"] = "Calibration"
     app.run()
-    assert app.button(key="auto_start").label == "Collect to dispense"
+    assert app.button(key="auto_start").label == "Start Calibration"
     assert app.button(key="auto_start").disabled
-    app.number_input(key="auto_transfer_steps").set_value(1600)
+    app.number_input(key="auto_displacement_wet_trial").set_value(0.5)
     app.number_input(key="auto_source_wet_trial").set_value(50.0)
     app.text_input(key="auto_operator").set_value("Operator")
-    for confirmation in ("reference", "fixture", "arm"):
-        app.checkbox(key=f"auto_{confirmation}_wet_trial").set_value(True)
+    app.checkbox(key="auto_checks_wet_trial").set_value(True)
     app.run()
     assert not app.exception
     app.button(key="auto_start").click().run()
     assert not app.exception
     assert worker.current is not None
+    assert worker.current.request.steps == (1600,)
     assert join(worker.current)["state"] == State.COMPLETED
     assert visits == [(True, config.source.work), (False, config.balance.work)]
     assert len(repository.trials(worker.current.run_id)) == 1
+    app.run()
+    assert not app.exception
+    assert any("Measurement saved. Dispensed" in result.value for result in app.success)
 
 
 def test_repeated_wet_requires_confirmed_trial_and_leaks_block_model_approval(
@@ -468,8 +479,10 @@ def test_repeated_wet_requires_confirmed_trial_and_leaks_block_model_approval(
     request = live("repeated", revision, steps=(1600, 3200))
     assert join(worker.start(request))["state"] == State.COMPLETED
     session_id = request.session.session_id
-    rows = storage.load_records(session_id)
-    model_id = storage.save_model(session_id, [row["measurement_id"] for row in rows])
+    (provisional,) = storage.list_models(session_id)
+    assert provisional["validation_status"] == "pending"
+    model_id = provisional["model_id"]
+    assert storage.save_model(session_id) == model_id
     with pytest.raises(ValueError, match="leakage was unresolved"):
         storage.review_model(model_id, "Reviewer", approve=True)
     with pytest.raises(ValueError, match="leakage was unresolved"):
