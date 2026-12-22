@@ -176,15 +176,6 @@ def _plan_from_status(
     return route, entry, position, paths
 
 
-def preview_xyz_route(
-    version: StationVersion,
-    status: MachineStatus,
-    destination: Destination | None = None,
-) -> dict[str, tuple[Move, ...]]:
-    _, _, _, paths = _plan_from_status(version, status, destination)
-    return paths
-
-
 class RouteMotion(LiveXYZMotion):
     def _verify_configuration(self, status: MachineStatus) -> None:
         verify_xyz_configuration(

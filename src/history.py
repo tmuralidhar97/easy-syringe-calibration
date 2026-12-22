@@ -10,9 +10,15 @@ import streamlit as st
 from plotly import graph_objects as go
 
 from src import storage
-from src.analysis import CalibrationModel, fit_volume_model, grouped_summary
+from src.analysis import (
+    CalibrationModel,
+    fit_volume_model,
+    grouped_summary,
+    predict_microsteps,
+)
 from src.calibration import CalibrationSession
 from src.plots import calibration_figure, repeatability_figure, residuals_figure
+from src.syringe import MotorConfiguration
 from src.ui_format import MOVEMENT_FORMATS, number_columns
 
 
@@ -140,7 +146,11 @@ def download_csvs(
         )
 
 
-def _review_controls(session: CalibrationSession, model: dict[str, Any]) -> None:
+def _review_controls(
+    session: CalibrationSession,
+    model: dict[str, Any],
+    sessions: list[CalibrationSession],
+) -> None:
     if session.leakage_validated is False:
         st.info(
             "Leakage was unresolved for this session. Its models remain experimental."
@@ -153,22 +163,50 @@ def _review_controls(session: CalibrationSession, model: dict[str, Any]) -> None
         or model["approval_status"] != "unapproved"
     ):
         return
-    needs_validation = model["validation_status"] == "pending"
-    with st.form(f"review_{model['model_id']}"):
-        if needs_validation:
-            st.caption(
-                "Record validation after evaluating this version against experimental data."
-            )
-        reviewer = st.text_input("Reviewer")
-        label = (
-            "Record experimental validation"
-            if needs_validation
-            else "Approve as production model"
+    needs_validation = not model["accuracy_validation"]
+    candidates = {
+        item.session_id: item
+        for item in sessions
+        if item.session_id != session.session_id
+        and item.status == "completed"
+        and item.mode == "real"
+        and storage.hardware_configuration(item)
+        == storage.hardware_configuration(session)
+        and item.leakage_validated is not False
+    }
+    if needs_validation and not candidates:
+        st.info(
+            "Independent accuracy testing needs a separate completed real session with the same hardware."
         )
-        if st.form_submit_button(label):
+        return
+    with st.form(f"review_{model['model_id']}"):
+        reviewer = st.text_input("Reviewer")
+        validation_id = tolerance = None
+        if needs_validation:
+            validation_id = st.selectbox(
+                "Independent accuracy-test session",
+                candidates,
+                index=None,
+                format_func=lambda key: session_label(candidates[key]),
+            )
+            tolerance = st.number_input(
+                "Maximum acceptable volume error (mL)",
+                min_value=0.000001,
+                value=None,
+                format="%.6f",
+            )
+        if st.form_submit_button(
+            "Check independent accuracy"
+            if needs_validation
+            else "Approve production model"
+        ):
             try:
                 storage.review_model(
-                    model["model_id"], reviewer, approve=not needs_validation
+                    model["model_id"],
+                    reviewer,
+                    approve=not needs_validation,
+                    validation_session_id=validation_id,
+                    tolerance_ml=tolerance,
                 )
             except (OSError, sqlite3.Error, ValueError) as error:
                 st.error(str(error))
@@ -177,6 +215,7 @@ def _review_controls(session: CalibrationSession, model: dict[str, Any]) -> None
 
 
 def _historical_graphs(
+    session: CalibrationSession,
     records: list[dict[str, Any]],
     saved_model: dict[str, Any] | None,
 ) -> None:
@@ -203,32 +242,71 @@ def _historical_graphs(
             }
         )
 
-    plots = (
-        (
-            "Volume calibration",
-            calibration_figure(records, model, "volume"),
-            "Historical volumes and fitted calibration across nominal microsteps",
-        ),
-        (
-            "Mass calibration",
-            calibration_figure(records, model, "mass"),
-            "Historical dispensed water masses across nominal microsteps",
-        ),
-        (
-            "Residuals",
-            residuals_figure(records, model),
-            "Historical measured volume minus fitted volume across nominal microsteps",
-        ),
-        (
-            "Repeatability",
-            repeatability_figure(records),
-            "Historical replicate volume distributions for each nominal movement",
-        ),
+    motor = MotorConfiguration.from_session(session)
+    scale = motor.displacement_per_microstep
+    volume = calibration_figure(records, model, "volume", mm_per_microstep=scale)
+    st.plotly_chart(
+        volume,
+        alt="Measured and fitted water volume across plunger displacements",
+        key="history_plot_0",
     )
-    columns = st.columns(2)
-    for index, (label, figure, alt) in enumerate(plots):
-        with columns[index % 2]:
-            st.plotly_chart(figure, alt=alt, key=f"history_plot_{index}")
+    st.write(
+        f"Volume (mL) = {model.slope / scale:.8g} × displacement (mm) {model.intercept:+.4g}"
+    )
+    grouped = grouped_summary(records)
+    repeats = grouped[grouped["measurement_count"] > 1]["standard_deviation_volume_ml"]
+    accuracy = saved_model["accuracy_validation"] if saved_model else None
+    with st.grid(3, min_column_width=145):
+        st.metric("Fit RMSE (mL)", f"{model.rmse:.6g}")
+        st.metric(
+            "Repeatability (mean SD, mL)",
+            f"{repeats.mean():.6g}" if not repeats.empty else "No repeats",
+        )
+        st.metric(
+            "Independent accuracy (max error, mL)",
+            f"{accuracy['max_error_ml']:.6g}" if accuracy else "Not tested",
+        )
+    with st.expander("Advanced graphs and statistics"):
+        if model.r_squared is not None:
+            st.caption(f"Fit R² {model.r_squared:.6g}")
+        st.dataframe(
+            grouped,
+            hide_index=True,
+            alt="Means and standard deviations at each commanded movement",
+        )
+        desired_volume = st.number_input(
+            "Desired volume (mL)", min_value=0.0, value=None, format="%.6f"
+        )
+        if desired_volume is not None:
+            try:
+                microsteps = predict_microsteps(model, desired_volume)
+            except ValueError as error:
+                st.warning(str(error))
+            else:
+                st.caption(
+                    f"Predicted plunger displacement {microsteps * scale:.6f} mm"
+                )
+        plots = (
+            ("Volume calibration", volume, "Water volume by plunger displacement"),
+            (
+                "Mass calibration",
+                calibration_figure(records, model, "mass"),
+                "Measured water mass by movement",
+            ),
+            (
+                "Residuals",
+                residuals_figure(records, model),
+                "Measured minus fitted water volume",
+            ),
+            (
+                "Repeatability",
+                repeatability_figure(records),
+                "Distribution of repeated water volumes",
+            ),
+        )
+        for index, (label, figure, alt) in enumerate(plots):
+            if index:
+                st.plotly_chart(figure, alt=alt, key=f"history_plot_{index}")
             model_ref = saved_model["model_id"] if saved_model else "current"
             name = label.lower().replace(" ", "_")
             st.download_button(
@@ -382,7 +460,7 @@ def _compare_sessions(
 
 
 def render_history(sessions: list[CalibrationSession]) -> None:
-    st.header("History", anchor=False, divider="blue")
+    st.header("Results & History", anchor=False, divider="blue")
     if not sessions:
         st.info("No calibration sessions yet.")
         return
@@ -432,16 +510,25 @@ def render_history(sessions: list[CalibrationSession]) -> None:
     if session.notes:
         st.text(session.notes)
     records = storage.load_records(selected_id)
-    if records:
-        render_measurement_table(
-            records,
-            alt="Historical calibration measurements, including exclusions and their reasons",
-        )
-        with st.expander("Download measurements"):
-            download_csvs(selected_id, records, prefix="history")
-    else:
-        st.info("This session has no recorded measurements.")
+    included_ids = {row["measurement_id"] for row in records if row["included"]}
     models = {model["model_id"]: model for model in storage.list_models(selected_id)}
+    if (
+        session.status != "archived"
+        and len({row["commanded_microsteps"] for row in records if row["included"]})
+        >= 2
+        and not any(
+            set(model["source_measurement_ids"]) == included_ids
+            for model in models.values()
+        )
+    ):
+        try:
+            storage.save_model(selected_id)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            st.warning(f"Could not save a provisional fit. {error}")
+        else:
+            models = {
+                model["model_id"]: model for model in storage.list_models(selected_id)
+            }
     selected_model_id = st.selectbox(
         "Curve to display",
         [None, *models],
@@ -453,21 +540,61 @@ def render_history(sessions: list[CalibrationSession]) -> None:
             else "Current included measurements"
         ),
     )
-    model = models.get(selected_model_id)
+    model = models.get(selected_model_id) or next(
+        (
+            item
+            for item in models.values()
+            if set(item["source_measurement_ids"]) == included_ids
+        ),
+        None,
+    )
+    if records or model:
+        _historical_graphs(session, records, model)
     if model is not None:
-        r_squared = model["r_squared"]
-        r_squared_label = f"{r_squared:.6g}" if r_squared is not None else "unavailable"
-        st.caption(
-            f"Slope {model['slope']:.8g} mL/microstep · Intercept {model['intercept']:.4f} mL · "
-            f"R² {r_squared_label} · RMSE {model['rmse']:.4f} mL"
-        )
+        if model["provisional"]:
+            st.caption("Provisional calibration fit")
         download_json(
-            "Download saved model JSON",
+            "Model JSON",
             model,
-            f"{selected_model_id}_model.json",
+            f"{model['model_id']}_model.json",
             "download_historical_model",
         )
-        _review_controls(session, model)
-    if records or model is not None:
-        _historical_graphs(records, model)
-    _compare_sessions(session, sessions)
+        with st.expander("Independent accuracy and model approval"):
+            _review_controls(session, model, sessions)
+    if records:
+        render_measurement_table(
+            records,
+            alt="Calibration measurements, including exclusions and their reasons",
+        )
+        download_csvs(selected_id, records, prefix="history")
+        if session.status == "open" and storage.automation_context(selected_id) is None:
+            with (
+                st.expander("Include or exclude a measurement"),
+                st.form("measurement_exclusion_form", border=False),
+            ):
+                records_by_id = {row["measurement_id"]: row for row in records}
+                measurement = st.selectbox(
+                    "Measurement to update",
+                    list(records_by_id),
+                    format_func=lambda key: (
+                        f"{measurement_point_label(records_by_id[key])} · {key[:8]}"
+                    ),
+                )
+                excluded = st.checkbox("Exclude this measurement from analysis")
+                reason = st.text_input("Reason for exclusion")
+                if st.form_submit_button("Save change"):
+                    try:
+                        storage.set_record_inclusion(
+                            selected_id,
+                            measurement,
+                            included=not excluded,
+                            reason=reason,
+                        )
+                    except (OSError, sqlite3.Error, ValueError) as error:
+                        st.error(str(error))
+                    else:
+                        st.rerun()
+    else:
+        st.info("This session has no recorded measurements.")
+    with st.expander("Advanced session comparison"):
+        _compare_sessions(session, sessions)

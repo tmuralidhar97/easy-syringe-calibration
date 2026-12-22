@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Lock, Thread
@@ -200,6 +200,29 @@ def _finish(attempt_id: int, error: str | None = None) -> None:
             "UPDATE homing_attempts SET status = ?, error = ? WHERE attempt_id = ?",
             ("fault" if error else "completed", error, attempt_id),
         )
+
+
+@contextmanager
+def syringe_motion_attempt(version: StationVersion, status: MachineStatus, action: str):
+    """Record a manual stroke under the existing syringe recovery interlock."""
+    approval = HomingApproval(
+        version.connection,
+        version.version,
+        status.firmware_key,
+        status.process_id,
+        f"Manual {action}",
+        (SYRINGE_HOMING_MODE,),
+    )
+    attempt_id = _begin(approval, SYRINGE_HOMING_MODE)
+    try:
+        yield
+        _finish(attempt_id)
+    except Exception as error:
+        invalidate_syringe_position(version.connection)
+        _finish(
+            attempt_id, f"Manual {action} failed. Inspect P1 before recovery. {error}"
+        )
+        raise
 
 
 class HomingWorker:

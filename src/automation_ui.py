@@ -3,53 +3,50 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import asdict
+from math import isfinite
 
 import pandas as pd
 import streamlit as st
 
 from src import automation_storage as repository
-from src import storage
-from src.analysis import fit_volume_model, grouped_summary, model_to_dict
 from src.automation import (
     LIVE_SYRINGE_RUNS,
+    LIVE_WEIGHING_RUNS,
     STATION_TESTS,
     Request,
     canonical_position,
+    manual_syringe_stroke,
     preview,
     station_test_plan,
     worker,
 )
 from src.calibration import create_session
-from src.hardware_access import HardwareLease
+from src.config import CALIBRATION
+from src.hardware_access import HardwareLease, manual_kern_balance
 from src.machine_control import homing_interlock, homing_worker
 from src.machine_control_ui import render_machine_control
 from src.moonraker import (
-    SYRINGE_HOME_POSITION,
     Connection,
     MachineStatus,
     Moonraker,
     MoonrakerError,
     known_syringe_position,
     verify_configuration,
-    verify_loaded_homing_reference,
     verify_preparation_limits,
     verify_syringe_configuration,
     verify_syringe_homing_setup,
     verify_syringe_position,
 )
-from src.plots import calibration_figure, repeatability_figure, residuals_figure
 from src.stations import (
     P1_DISPENSING_REFERENCE,
     PREPARATION_DEFAULTS,
     PREPARATION_FIELDS,
     SETTING_LABELS,
     StationDraft,
-    Stations,
     XYZRoute,
 )
-from src.syringe import stroke_for
+from src.syringe import MotorConfiguration, steps_for_displacement, stroke_for
 from src.ui_format import format_xyz, number_columns
-from src.volume import water_density_g_ml
 from src.xyz_route import (
     outstanding_xyz_route,
     route_worker,
@@ -57,11 +54,11 @@ from src.xyz_route import (
 
 UI_ERRORS = (ValueError, MoonrakerError, OSError, sqlite3.Error)
 KINDS = {
-    "wet_trial": "Collect to dispense",
+    "wet_trial": "Single Trial",
     "water_move": "Water station movement test",
     "balance_move": "Balance station movement test",
     "dry_syringe": "Dry syringe stroke",
-    "repeated": "Repeated calibration",
+    "repeated": "Repeated Calibration",
 }
 SETTING_FORMATS = {
     "aspiration_settle": "%.1f",
@@ -72,6 +69,12 @@ SETTING_FORMATS = {
     "syringe_maximum": "%.3f",
     "max_load_g": "%.4f",
     "max_water_g_per_mm": "%.4f",
+}
+STROKE_DEFAULTS = {
+    "aspiration_speed": 1.0,
+    "dispensing_speed": 1.0,
+    "aspiration_acceleration": 1.0,
+    "dispensing_acceleration": 1.0,
 }
 TRIAL_FORMATS = {
     "microsteps": "%d",
@@ -108,7 +111,7 @@ def _status_caption(status: MachineStatus) -> None:
 
 
 def render_stations() -> None:
-    st.header("Station setup", anchor=False, divider="blue")
+    st.header("Stations and syringe", anchor=False, divider="blue")
     saved = repository.current_stations()
     suffix = f"station_{saved.version if saved else 'new'}"
     cfg = saved.draft.data if saved else {}
@@ -164,10 +167,6 @@ def render_stations() -> None:
             disabled=blocked,
         )
     connection = Connection(url.strip(), timeout)
-
-    render_machine_control(
-        connection, saved.version if saved else None, cfg.get("travel_z"), saved
-    )
 
     data: dict = {}
     with st.expander(
@@ -256,7 +255,9 @@ def render_stations() -> None:
         with st.grid(3, min_column_width=170):
             for field, label in SETTING_LABELS.items():
                 if field not in ("xy_speed", "z_speed", *PREPARATION_FIELDS):
-                    data[field] = number(field, label, cfg.get(field))
+                    data[field] = number(
+                        field, label, cfg.get(field, STROKE_DEFAULTS.get(field))
+                    )
         loaded_checked = st.checkbox(
             "I verified the fixture and the loaded Hamilton syringe stroke and dispensing reference.",
             key=f"{suffix}_loaded_syringe_checked",
@@ -417,7 +418,7 @@ def render_station_moves() -> None:
     _, homing_attempt = homing_interlock()
     homing_blocks_start = homing_worker.active or homing_attempt is not None
     if homing_blocks_start:
-        st.info("Finish or recover homing in Station setup before starting a move.")
+        st.info("Finish or recover homing before starting a move.")
     geometry = saved.draft.data if saved else {}
     for key, label in (("source", "Collection point"), ("balance", "Weighing station")):
         station = geometry.get(key) or {}
@@ -440,7 +441,7 @@ def render_station_moves() -> None:
         try:
             if saved is None:
                 raise ValueError(
-                    "Save the station coordinates and travel limits in Station setup."
+                    "Save the station coordinates and travel limits in Settings."
                 )
             if attempt or homing_blocks_start:
                 raise ValueError(
@@ -472,7 +473,7 @@ def render_station_moves() -> None:
                 st.rerun()
         return
     if saved is None:
-        st.info("Save the station coordinates and travel limits in Station setup.")
+        st.info("Save the station coordinates and travel limits in Settings.")
         return
     issues = saved.draft.validation_errors(xyz_only=True)
     if issues:
@@ -495,280 +496,380 @@ def _render_xyz_progress(was_active: bool) -> None:
         st.button("Stop XYZ route", on_click=route_worker.stop.set)
 
 
-def render_calibration_runs() -> None:
-    st.header("Calibration runs", anchor=False, divider="blue")
+def render_machine(*, calibration_only: bool = False) -> None:
     saved = repository.current_stations()
+    if saved is None or not saved.connection.url:
+        st.info("Save the printer connection in Settings to use machine controls.")
+        return
+    render_machine_control(
+        saved.connection,
+        saved.version,
+        saved.draft.data.get("travel_z"),
+        saved,
+        calibration_only=calibration_only,
+    )
+
+
+def render_syringe_control() -> None:
+    st.subheader("Syringe control", anchor=False)
+    saved = repository.current_stations()
+    if saved is None or not saved.firmware_key or not saved.loaded_syringe_validated:
+        st.info(
+            "Validate the full calibration setup and loaded syringe limits in Settings."
+        )
+        return
+    config = saved.validated_stations()
+    report = st.session_state.get("machine_report")
+    status = report[1][2] if report and report[0] == saved.connection else None
+    progress = homing_worker.progress
+    if (
+        progress
+        and progress.connection == saved.connection
+        and progress.status
+        and (
+            not report
+            or report[0] != saved.connection
+            or (
+                status is not None
+                and progress.status.process_id == status.process_id
+                and progress.status.eventtime > status.eventtime
+            )
+        )
+    ):
+        status = progress.status
+    if status and status.firmware_key != saved.firmware_key:
+        status = None
+    displacement = st.number_input(
+        "Plunger movement (mm)",
+        min_value=0.0,
+        value=1.0,
+        step=0.01,
+        format="%.6f",
+        key="manual_syringe_mm",
+    )
+    steps = None
+    stroke_valid = False
+    position = None
+    aspirated = None
+    block, attempt = homing_interlock()
+    busy = bool(
+        block or attempt or homing_worker.active or route_worker.active or worker.active
+    )
+    if status is not None and not busy:
+        position = known_syringe_position(saved.connection, status)
+        aspirated = known_syringe_position(
+            saved.connection, status, aspirated_only=True
+        )
+        try:
+            motor = MotorConfiguration.from_klipper(status.syringe_settings)
+            steps = steps_for_displacement(displacement, motor)
+            stroke_for(config, steps, motor=motor)
+        except ValueError as error:
+            st.caption(str(error))
+        else:
+            stroke_valid = True
+    st.caption("Aspirate at the collection point. Dispense at the weighing point.")
+    with st.container(horizontal=True):
+        aspirate = st.button(
+            "Aspirate",
+            key="manual_aspirate",
+            disabled=busy
+            or not stroke_valid
+            or position != config.controller_reference,
+        )
+        dispense = st.button(
+            "Dispense",
+            key="manual_dispense",
+            disabled=busy or aspirated is None,
+            help="Returns the tracked aspiration stroke to the dispensing reference.",
+        )
+    if aspirate or dispense:
+        try:
+            with st.spinner("Moving syringe…"):
+                status = manual_syringe_stroke(saved, displacement, aspiration=aspirate)
+        except UI_ERRORS as error:
+            st.session_state["manual_syringe_result"] = (False, str(error))
+        else:
+            st.session_state["machine_report"] = (
+                saved.connection,
+                (True, status.state, status, None),
+            )
+            st.session_state["manual_syringe_result"] = (
+                True,
+                "Aspiration complete." if aspirate else "Dispensing complete.",
+            )
+        st.rerun()
+    if message := st.session_state.pop("manual_syringe_result", None):
+        (st.success if message[0] else st.error)(message[1])
+    with st.grid(3, min_column_width=145):
+        st.metric("Calculated microsteps", f"{steps:,}" if steps is not None else "—")
+        st.metric(
+            "Commanded syringe position",
+            f"{position:.6g} mm" if position is not None else "Unknown",
+        )
+        st.metric("Dispensing reference", f"{config.controller_reference:.6g} mm")
+    if position is None and not busy:
+        st.caption(
+            "Refresh machine status, then home and prepare the syringe if its position is unknown."
+        )
+
+
+def render_calibration_runs(*, commissioning: bool = False) -> None:
+    saved = repository.current_stations()
+    options = (*STATION_TESTS, "dry_syringe") if commissioning else LIVE_WEIGHING_RUNS
     kind = st.segmented_control(
-        "Calibration type",
-        tuple(KINDS),
-        default="wet_trial",
+        "Commissioning test" if commissioning else "Calibration mode",
+        options,
+        default=options[0],
         required=True,
         format_func=KINDS.get,
-        key="calibration_kind",
+        key="commissioning_kind" if commissioning else "calibration_kind",
     )
-    _, homing_attempt = homing_interlock()
-    homing_blocks_start = homing_worker.active or homing_attempt is not None
-    if homing_blocks_start:
-        st.info("Finish or recover homing in Station setup before starting a run.")
-    config = None
-    if saved:
-        if saved.firmware_key:
-            config = saved.validated_stations()
-        elif not saved.draft.validation_errors():
-            config = Stations.from_dict(saved.draft.data)
-    st.warning(
-        "Use the physical emergency stop for an immediate stop. Software Stop waits for a verified checkpoint."
+    wet = kind in LIVE_WEIGHING_RUNS
+    config = saved.validated_stations() if saved and saved.firmware_key else None
+    calibration_block, homing_attempt = homing_interlock()
+    motion_blocked = (
+        worker.active
+        or calibration_block is not None
+        or homing_worker.active
+        or homing_attempt is not None
+        or route_worker.active
+        or outstanding_xyz_route() is not None
     )
-    if saved and saved.firmware_key:
-        st.caption(f"Station revision {saved.version} · {saved.connection.url}")
-    else:
-        st.info("Validate the calibration in Station setup before running it live.")
-    loaded_ready = bool(saved and saved.firmware_key and saved.loaded_syringe_validated)
-    if kind in LIVE_SYRINGE_RUNS and not loaded_ready:
+    if not commissioning:
+        with st.expander(
+            "Machine controls", key="calibration_machine", on_change="rerun"
+        ) as machine:
+            if machine.open:
+                render_machine(calibration_only=True)
+        report = st.session_state.get("machine_report")
+        status = (
+            report[1][2] if saved and report and report[0] == saved.connection else None
+        )
+        if st.button(
+            "Check readiness", key="auto_status", disabled=not saved or motion_blocked
+        ):
+            try:
+                status = _status(saved.connection)
+                st.session_state["machine_report"] = (
+                    saved.connection,
+                    (True, status.state, status, None),
+                )
+            except UI_ERRORS as error:
+                status = None
+                st.session_state.pop("machine_report", None)
+                st.error(str(error))
+        loaded = bool(saved and saved.firmware_key and saved.loaded_syringe_validated)
+        position = (
+            known_syringe_position(saved.connection, status)
+            if saved and status
+            else None
+        )
+        with st.container(horizontal=True):
+            st.badge(
+                "XYZ homed"
+                if status and set("xyz") <= set(status.homed_axes)
+                else "XYZ home unconfirmed"
+            )
+            st.badge(
+                "Syringe prepared"
+                if loaded
+                and config is not None
+                and position == config.controller_reference
+                else "Syringe homed, preparation unconfirmed"
+                if position is not None
+                else "Syringe home unconfirmed"
+            )
+            st.badge(
+                "Loaded limits validated"
+                if loaded
+                else "Validate loaded limits in Settings"
+            )
+            st.badge(
+                "KERN in use by Manual Control"
+                if manual_kern_balance.is_connected
+                else "KERN connects at start"
+            )
+    if config is None:
+        st.info("Validate the full calibration setup in Settings to run live trials.")
+    if motion_blocked and not worker.active:
         st.info(
-            "Validate the loaded syringe stroke and dispensing reference in Station setup."
+            calibration_block
+            or "Finish or recover the outstanding motion operation first."
         )
-    if saved and st.button(
-        "Read Klipper status", key="auto_status", disabled=worker.active
-    ):
-        try:
-            _status_caption(_status(saved.connection))
-        except UI_ERRORS as error:
-            st.error(str(error))
-    if kind in ("wet_trial", "repeated"):
-        st.caption(
-            "Disconnect the balance on the Manual tab before automated weighing."
-        )
-    if kind == "wet_trial" and saved:
-        geometry = saved.draft.data
-        route = []
-        for key, label in (("source", "Collect"), ("balance", "Dispense")):
-            station = geometry.get(key) or {}
-            xyz = tuple(station.get(axis) for axis in ("x", "y", "work_z"))
-            if all(value is not None for value in xyz):
-                route.append(f"{label} at {format_xyz(xyz)} mm")
-        if route:
-            st.caption(" → ".join(route))
-    if config is not None and kind not in STATION_TESTS:
-        with st.expander("Syringe timing"), st.grid(4, min_column_width=140):
-            for tag in (
-                "aspiration_speed",
-                "dispensing_speed",
-                "aspiration_settle",
-                "dispensing_settle",
-            ):
-                value = SETTING_FORMATS.get(tag, "%.2f") % getattr(config, tag)
-                st.caption(f"{SETTING_LABELS[tag]} · {value}")
 
     if reset_kind := st.session_state.pop("auto_reset_kind", None):
-        for field in ("arm", "reference", "fixture", "loaded_home_path"):
-            st.session_state[f"auto_{field}_{reset_kind}"] = False
-    wet = kind in ("wet_trial", "repeated")
-    transfer_steps = None
-    if kind == "wet_trial":
-        transfer_steps = st.number_input(
-            "Transfer stroke (microsteps)",
-            min_value=1,
+        st.session_state[f"auto_checks_{reset_kind}"] = False
+    displacements: tuple[float, ...] = ()
+    invalid_stroke = False
+    if kind == "repeated":
+        values = st.text_input(
+            "Plunger displacements (mm)",
+            key="auto_displacements",
+            help="Separate settings with commas.",
+        )
+        try:
+            displacements = tuple(float(value.strip()) for value in values.split(","))
+            invalid_stroke = any(not isfinite(mm) or mm <= 0 for mm in displacements)
+        except ValueError:
+            invalid_stroke = True
+        if invalid_stroke and values:
+            st.caption("Enter positive displacements separated by commas.")
+    elif kind not in STATION_TESTS:
+        displacement = st.number_input(
+            "Plunger displacement (mm)",
+            min_value=0.000001,
             value=None,
-            step=1,
-            key="auto_transfer_steps",
-            help="Enter one stroke within the verified syringe limits.",
+            step=0.01,
+            format="%.6f",
+            key=f"auto_displacement_{kind}",
         )
-    steps_text = (
-        st.text_input(
-            "Stroke settings (microsteps)",
-            key=f"auto_steps_{kind}",
-            help="Separate different settings with commas.",
-        )
-        if kind not in STATION_TESTS and kind != "wet_trial"
-        else ""
-    )
-    repetitions = 1
-    with st.grid(3, min_column_width=150):
-        if kind == "repeated":
-            repetitions = st.number_input(
-                "Repetitions per point",
-                1,
-                100,
-                1,
-                step=1,
-                key=f"auto_reps_{kind}",
-            )
-        temperature = st.number_input(
-            "Water temperature (°C)",
-            0.0,
-            40.0,
-            20.0,
-            step=0.5,
-            format="%.1f",
-            disabled=not wet,
-            key="auto_temperature",
-        )
-        water = st.number_input(
-            "Usable source water (g)",
-            min_value=0.0,
-            value=0.0,
-            step=0.1,
-            format="%.4f",
-            disabled=not wet,
-            key=f"auto_source_{kind}",
-            help="Enter usable water above the minimum immersion level at the validated aspiration height.",
-        )
+        if displacement is not None:
+            displacements = (displacement,)
+        invalid_stroke = not displacements
+
+    repetitions, temperature, water = 1, CALIBRATION.water_temperature_c, 0.0
     if wet:
-        with st.expander("Balance stability"), st.grid(3, min_column_width=140):
-            readings = st.number_input(
-                "Required stable readings", 2, 50, 5, key="auto_readings"
+        with st.grid(4, min_column_width=145):
+            if kind == "repeated":
+                repetitions = st.number_input(
+                    "Repetitions per displacement",
+                    1,
+                    100,
+                    CALIBRATION.repetitions,
+                    key=f"auto_reps_{kind}",
+                )
+            else:
+                st.metric("Repetitions", 1)
+            temperature = st.number_input(
+                "Water temperature (°C)",
+                0.0,
+                40.0,
+                CALIBRATION.water_temperature_c,
+                step=0.5,
+                key="auto_temperature",
             )
-            tolerance = st.number_input(
-                "Stability tolerance (mg)", 0.01, 50.0, 0.5, key="auto_tolerance"
+            water = st.number_input(
+                "Usable source water (g)",
+                min_value=0.0,
+                value=0.0,
+                step=0.1,
+                key=f"auto_source_{kind}",
+                help="Water above the minimum immersion level at the validated aspiration height.",
             )
-            timeout = st.number_input(
-                "Stable reading timeout (s)", 1.0, 300.0, 30.0, key="auto_timeout"
+            st.metric(
+                "Total measurements",
+                0 if invalid_stroke else len(displacements) * repetitions,
             )
-    else:
-        readings, tolerance, timeout = 5, 0.5, 30.0
 
     operator = st.text_input("Supervising operator", key="auto_operator")
-    leakage = st.checkbox("Syringe leak repair verified", key="auto_leakage")
-    if not leakage:
-        st.warning(
-            "Measurements stay experimental until the syringe leak repair is verified."
+    with st.container(border=True):
+        st.subheader("Pre-run checklist", anchor=False)
+        st.markdown(
+            "- Check the toolhead and syringe path and take exclusive control of P1.\n"
+            "- Confirm the dispensing reference and loaded syringe clearance."
+            + (
+                "\n- Check usable water and container capacity, and release the KERN balance from Manual Control."
+                if wet
+                else ""
+            )
         )
-    home_syringe = (
-        kind in LIVE_SYRINGE_RUNS
-        and loaded_ready
-        and config is not None
-        and config.controller_reference == SYRINGE_HOME_POSITION
-        and st.checkbox(
-            "Home syringe at start",
-            key=f"auto_home_syringe_{kind}",
-            help="Uses HOME_SYRINGE when its 1.0 mm retract position matches the independently validated dispensing reference.",
+        confirmed = st.checkbox(
+            "I have completed these checks and authorize this run.",
+            key=f"auto_checks_{kind}",
         )
-    )
-    loaded_home_path = home_syringe and st.checkbox(
-        "I verified the complete switch-seeking and retract path with the syringe attached.",
-        key=f"auto_loaded_home_path_{kind}",
-    )
-    reference = st.checkbox(
-        "I independently verified the syringe dispensing reference for this setup.",
-        key=f"auto_reference_{kind}",
-    )
-    fixture = st.checkbox(
-        "I checked toolhead and syringe clearance, water level and load where applicable, and have exclusive control.",
-        key=f"auto_fixture_{kind}",
-    )
-    armed = st.checkbox("Authorize live motion", key=f"auto_arm_{kind}")
+        leakage = st.checkbox("Syringe leak repair verified", key="auto_leakage")
+        if wet and not leakage:
+            st.caption("Measurements remain experimental while leakage is unresolved.")
 
-    steps = ()
-    invalid_steps = False
-    if kind == "wet_trial":
-        steps = (transfer_steps,) if transfer_steps is not None else ()
-        invalid_steps = not steps
-    elif kind not in STATION_TESTS:
-        try:
-            steps = tuple(int(value.strip()) for value in steps_text.split(","))
-            if any(step <= 0 for step in steps) or len(steps) != len(set(steps)):
-                raise ValueError
-        except ValueError:
-            st.caption("Enter different positive whole numbers of microsteps.")
-            invalid_steps = True
-    signature = (
-        kind,
-        saved.version if saved else None,
-        steps,
-        repetitions,
-        config,
-        home_syringe,
-    )
-
-    def read_plan(*, show_status: bool = False):
+    def read_plan():
         if saved is None or config is None:
-            raise ValueError("Configure the stations before previewing movement.")
+            raise ValueError("Validate the station settings first.")
         status = _status(saved.connection)
         motor = verify_configuration(config, status)
-        if home_syringe:
-            verify_syringe_homing_setup(status)
-            verify_loaded_homing_reference(config)
-        if saved.firmware_key and status.firmware_key != saved.firmware_key:
-            raise ValueError("Klipper configuration changed. Revalidate stations.")
-        if (
-            kind in LIVE_SYRINGE_RUNS
-            and saved.syringe_preparation_validated
-            and not home_syringe
-            and known_syringe_position(saved.connection, status)
+        if status.firmware_key != saved.firmware_key:
+            raise ValueError(
+                "Klipper configuration changed. Revalidate the stations in Settings."
+            )
+        if kind in LIVE_SYRINGE_RUNS and (
+            known_syringe_position(saved.connection, status)
             != config.controller_reference
         ):
             raise MoonrakerError(
-                "Move the homed syringe to its dispensing reference in Station setup."
+                "Prepare the homed syringe at its dispensing reference first."
             )
         position = status.xyz
-        if show_status:
-            _status_caption(status)
-        if kind in ("dry_syringe", "wet_trial", "repeated") and (
-            canonical_position(config, position)[2] != config.travel_z
+        if (
+            kind == "dry_syringe"
+            and canonical_position(config, position)[2] != config.travel_z
         ):
             raise ValueError(
-                "Place the toolhead at the validated travel height before this stage."
+                "Place the toolhead at the validated travel height before starting."
             )
         if kind in STATION_TESTS:
             paths = {KINDS[kind]: station_test_plan(config, position, kind)[:1]}
-        elif kind == "dry_syringe":
-            paths = {}
         else:
-            paths = preview(config, position)
+            paths = preview(config, position) if wet else {}
+        steps = tuple(steps_for_displacement(mm, motor) for mm in displacements)
+        if len(steps) != len(set(steps)):
+            raise ValueError(
+                "Each displacement must produce a distinct, positive whole microstep command."
+            )
         for step in steps:
-            stroke_for(config, step)
-        return position, paths, motor
+            stroke_for(config, step, motor=motor)
+        return position, paths, motor, steps
 
-    shown = st.session_state.get("auto_preview")
-    if st.button(
-        "Preview movement",
-        key="auto_preview_button",
-        disabled=config is None or invalid_steps or worker.active,
-    ):
-        st.session_state.pop("auto_preview", None)
-        shown = None
-        try:
-            position, paths, _ = read_plan(show_status=True)
-            shown = st.session_state["auto_preview"] = (signature, position, paths)
-        except UI_ERRORS as error:
-            st.error(str(error))
-    preview_matches = shown is not None and shown[0] == signature
-    if preview_matches and config is not None:
-        _render_preview(config, shown[2], steps, shown[1])
+    signature = (kind, saved.version if saved else None, displacements, repetitions)
+    readings, tolerance, timeout = 5, 0.5, 30.0
+    with st.expander("Advanced settings and movement preview"):
+        if wet:
+            with st.grid(3, min_column_width=140):
+                readings = st.number_input(
+                    "Required stable readings", 2, 50, 5, key="auto_readings"
+                )
+                tolerance = st.number_input(
+                    "Stability tolerance (mg)", 0.01, 50.0, 0.5, key="auto_tolerance"
+                )
+                timeout = st.number_input(
+                    "Stable reading timeout (s)", 1.0, 300.0, 30.0, key="auto_timeout"
+                )
+        if st.button(
+            "Preview movement",
+            key="auto_preview_button",
+            disabled=config is None or invalid_stroke or motion_blocked,
+        ):
+            st.session_state.pop("auto_preview", None)
+            try:
+                position, paths, _, steps = read_plan()
+                st.session_state["auto_preview"] = (signature, position, paths, steps)
+            except UI_ERRORS as error:
+                st.error(str(error))
+        shown = st.session_state.get("auto_preview")
+        preview_matches = shown is not None and shown[0] == signature
+        if preview_matches and config is not None:
+            _render_preview(config, shown[2], shown[3], shown[1])
     eligible = (
-        not worker.active
-        and not homing_blocks_start
-        and not route_worker.active
-        and outstanding_xyz_route() is None
-        and not invalid_steps
+        not motion_blocked
+        and not invalid_stroke
         and saved is not None
-        and saved.firmware_key
-        and armed
-        and reference
-        and (kind not in LIVE_SYRINGE_RUNS or loaded_ready)
-        and (not home_syringe or loaded_home_path)
-        and fixture
+        and config is not None
+        and confirmed
         and operator.strip()
-        and (kind == "wet_trial" or preview_matches)
+        and (kind in STATION_TESTS or saved.loaded_syringe_validated)
+        and (not wet or not manual_kern_balance.is_connected)
+        and (not commissioning or preview_matches)
     )
     if st.button(
-        KINDS[kind]
-        if kind == "wet_trial"
-        else ("Start calibration" if wet else "Run movement test"),
+        "Start Calibration" if wet else "Run commissioning test",
         key="auto_start",
         type="primary",
         icon=":material/play_arrow:",
         disabled=not eligible,
     ):
         try:
-            current_position, _, motor = read_plan()
-            if preview_matches:
-                expected_start = shown[1]
-            else:
-                expected_start = current_position
+            position, _, motor, steps = read_plan()
             session = create_session(
-                name=f"Automated calibration · {KINDS[kind]}",
+                name=KINDS[kind],
                 operator=operator,
                 syringe_id="Hamilton 81420 / P1",
                 water_temperature_c=temperature,
@@ -786,12 +887,10 @@ def render_calibration_runs() -> None:
                     steps,
                     water,
                     version=saved,
-                    authorized=armed,
-                    reference_verified=reference,
-                    home_syringe=home_syringe,
-                    loaded_home_path_verified=loaded_home_path,
-                    fixture_verified=fixture,
-                    expected_start=expected_start,
+                    authorized=confirmed,
+                    reference_verified=confirmed,
+                    fixture_verified=confirmed,
+                    expected_start=shown[1] if preview_matches else position,
                 )
             )
         except UI_ERRORS as error:
@@ -800,12 +899,8 @@ def render_calibration_runs() -> None:
             st.session_state["auto_reset_kind"] = kind
             st.session_state.pop("auto_preview", None)
             st.rerun()
-
     active = worker.active
-    _monitor = st.fragment(_render_monitor, run_every=0.6 if active else None)
-    _monitor(active)
-    if not active:
-        _render_results()
+    st.fragment(_render_monitor, run_every=0.6 if active else None)(active)
 
 
 def _render_monitor(was_active: bool) -> None:
@@ -831,45 +926,27 @@ def _render_monitor(was_active: bool) -> None:
             snapshot["completed"] / snapshot["total"],
             text=f"{snapshot['completed']} of {snapshot['total']} trials saved or completed",
         )
-    if snapshot["pausing"] and not snapshot["finished"]:
-        st.caption(
-            "Pause requested. The worker will wait at the next verified checkpoint."
-        )
     if snapshot["stopping"] and not snapshot["finished"]:
         st.caption("Software stop requested. A trial in motion may finish first.")
     if snapshot["state"] == "FAULT":
         st.error(snapshot["log"][-1])
-    with st.container(horizontal=True):
-        can_pause = run.request.kind in ("simulation", "wet_trial", "repeated")
+    if worker.active:
         st.button(
-            "Pause",
-            key="auto_pause",
-            on_click=run.control,
-            args=("pause",),
-            disabled=not worker.active
-            or not can_pause
-            or snapshot["pausing"]
-            or snapshot["stopping"],
-        )
-        st.button(
-            "Resume",
-            key="auto_resume",
-            on_click=run.control,
-            args=("resume",),
-            disabled=not worker.active
-            or not snapshot["pausing"]
-            or snapshot["stopping"],
-        )
-        st.button(
-            "Software stop",
+            "Stop",
             key="auto_stop",
             on_click=run.control,
             args=("stop",),
-            disabled=not worker.active or snapshot["stopping"],
+            disabled=snapshot["stopping"],
         )
-    st.subheader("Activity log")
-    st.code("\n".join(snapshot["log"]), language="text", height=180)
-    if was_active and (rows := repository.trials(run.run_id)):
+    with st.expander("Advanced activity log"):
+        st.code("\n".join(snapshot["log"]), language="text", height=180)
+    if rows := repository.trials(run.run_id):
+        if snapshot["finished"] and snapshot["completed"]:
+            latest = [row for row in rows if row["status"] == "completed"][-1]
+            st.success(
+                f"Measurement saved. Dispensed {latest['net_mass_mg']:.1f} mg "
+                f"({latest['volume_ml']:.4f} mL)."
+            )
         st.dataframe(
             pd.DataFrame(rows),
             column_config=number_columns(TRIAL_FORMATS),
@@ -878,7 +955,7 @@ def _render_monitor(was_active: bool) -> None:
         )
 
 
-def _render_results() -> None:
+def render_run_records() -> None:
     rows = repository.runs()
     if not rows:
         return
@@ -964,79 +1041,3 @@ def _render_results() -> None:
             mime="text/csv",
             on_click="ignore",
         )
-    records = storage.load_records(run["session_id"])
-    valid_points = {
-        record["commanded_microsteps"] for record in records if record["included"]
-    }
-    if len(valid_points) < 2:
-        if trial_rows:
-            st.info(
-                "Calibration curves require valid measurements at two distinct movement sizes."
-            )
-        return
-    try:
-        model = fit_volume_model(records)
-    except ValueError as error:
-        st.info(str(error))
-        return
-    density = water_density_g_ml(run["water_temperature_c"]) * 1000
-    fit = model_to_dict(model)
-    st.subheader("Calibration curves")
-    st.text(
-        f"Mass (mg) = {model.slope * density:.8g} × microsteps {model.intercept * density:+.1f}"
-    )
-    st.text(f"Volume (mL) = {model.slope:.8g} × microsteps {model.intercept:+.4f}")
-    st.plotly_chart(
-        calibration_figure(records, model, "mass"),
-        alt="Mass versus microsteps with mean and standard deviation",
-    )
-    st.plotly_chart(
-        calibration_figure(records, model, "volume"),
-        alt="Water volume versus microsteps with mean and standard deviation",
-    )
-    st.plotly_chart(
-        residuals_figure(records, model), alt="Volume residuals by commanded microsteps"
-    )
-    st.plotly_chart(
-        repeatability_figure(records),
-        alt="Volume repeatability by commanded microsteps",
-    )
-    st.dataframe(
-        grouped_summary(records),
-        column_config=number_columns(
-            {
-                "commanded_microsteps": "%d",
-                "mean_mass_mg": "%.1f",
-                "standard_deviation_mass_mg": "%.1f",
-                "mean_volume_ml": "%.4f",
-                "standard_deviation_volume_ml": "%.4f",
-            }
-        ),
-        hide_index=True,
-        alt="Mean, standard deviation and repetition count at each movement",
-    )
-    fit.update(
-        run_id=run_id,
-        station_version=run["station_version"],
-        leakage_validated=run["leakage_validated"],
-        approval_status="unapproved",
-        mass_slope_mg_per_microstep=model.slope * density,
-        mass_intercept_mg=model.intercept * density,
-    )
-    st.download_button(
-        "Download provisional coefficients",
-        json.dumps(fit, indent=2, allow_nan=False),
-        file_name=f"{run_id}_provisional_model.json",
-        mime="application/json",
-        on_click="ignore",
-    )
-    if st.button("Save provisional model to session", key="auto_save_model"):
-        try:
-            storage.save_model(
-                run["session_id"],
-                [record["measurement_id"] for record in records if record["included"]],
-            )
-        except UI_ERRORS as error:
-            st.error(str(error))
-        else:
-            st.success("Model saved. Its review and export are available in History.")

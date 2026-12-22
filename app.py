@@ -9,18 +9,14 @@ import httpx
 import streamlit as st
 
 from src import storage
-from src.analysis import (
-    CalibrationModel,
-    descriptive_statistics,
-    fit_volume_model,
-    model_to_dict,
-    predict_microsteps,
-)
 from src.automation_storage import current_stations
 from src.automation_ui import (
     render_calibration_runs,
+    render_machine,
+    render_run_records,
     render_station_moves,
     render_stations,
+    render_syringe_control,
 )
 from src.balance import Balance, MassMeasurement, SimulatedBalance
 from src.calibration import (
@@ -32,15 +28,10 @@ from src.calibration import (
 from src.config import BALANCE, CALIBRATION, SYRINGE
 from src.hardware_access import BalanceInUse, HardwareLease, manual_kern_balance
 from src.history import (
-    download_csvs,
-    download_json,
-    measurement_point_label,
     render_history,
-    render_measurement_table,
     session_label,
 )
 from src.moonraker import STEPPER, Moonraker, MoonrakerError
-from src.plots import calibration_figure, repeatability_figure, residuals_figure
 from src.syringe import MotorConfiguration
 from src.ui_format import MOVEMENT_FORMATS, format_steps
 from src.volume import water_density_g_ml
@@ -82,7 +73,7 @@ def _refresh_motor_configuration() -> MotorConfiguration:
     try:
         station = current_stations()
         if station is None:
-            raise ValueError("Save the Moonraker connection in Station setup first.")
+            raise ValueError("Save the Moonraker connection in Settings first.")
         with HardwareLease(automation=True), Moonraker(station.connection) as client:
             connected = True
             motor = client.syringe_motor_configuration()
@@ -241,7 +232,7 @@ def _disconnect_from_panel() -> None:
         st.session_state["balance_error"] = str(error)
 
 
-def _render_balance_panel(*, has_session: bool) -> bool:
+def _render_balance_panel(*, has_session: bool, readings: bool = True) -> bool:
     balance_driver = _manual_balance()
     connected = balance_driver is not None and balance_driver.is_connected
     with st.container(gap="small", border=True):
@@ -265,30 +256,33 @@ def _render_balance_panel(*, has_session: bool) -> bool:
                     type="primary",
                     icon=":material/link:",
                 )
-        with st.container(horizontal=True, gap="small"):
-            st.button(
-                "Read weight",
-                disabled=not connected,
-                key="read_weight",
-                on_click=_capture_measurement,
-                kwargs={"stable": False},
-            )
-            st.button(
-                "Read stable weight",
-                disabled=not connected or not has_session,
-                key="read_stable_weight",
-                on_click=_capture_measurement,
-                kwargs={"stable": True},
-            )
-        if isinstance(balance_driver, SimulatedBalance):
-            st.number_input("Simulated mass (g)", min_value=0.0, key="simulated_mass_g")
-        latest: MassMeasurement | None = st.session_state.get("last_measurement")
-        if latest is not None:
-            reading = "stable" if latest.stable else "live"
-            st.write(
-                f"**{latest.mass_g:.4f} g** · {latest.mass_mg:.1f} mg · {reading} · "
-                f"{latest.timestamp:%H:%M:%S %Z}"
-            )
+        if readings:
+            with st.container(horizontal=True, gap="small"):
+                st.button(
+                    "Read weight",
+                    disabled=not connected,
+                    key="read_weight",
+                    on_click=_capture_measurement,
+                    kwargs={"stable": False},
+                )
+                st.button(
+                    "Read stable weight",
+                    disabled=not connected or not has_session,
+                    key="read_stable_weight",
+                    on_click=_capture_measurement,
+                    kwargs={"stable": True},
+                )
+            if isinstance(balance_driver, SimulatedBalance):
+                st.number_input(
+                    "Simulated mass (g)", min_value=0.0, key="simulated_mass_g"
+                )
+            latest: MassMeasurement | None = st.session_state.get("last_measurement")
+            if latest is not None:
+                reading = "stable" if latest.stable else "live"
+                st.write(
+                    f"**{latest.mass_g:.4f} g** · {latest.mass_mg:.1f} mg · {reading} · "
+                    f"{latest.timestamp:%H:%M:%S %Z}"
+                )
         if st.session_state.get("balance_error"):
             st.error(st.session_state["balance_error"])
     return connected
@@ -356,8 +350,6 @@ def _session_form(sessions: list[CalibrationSession]) -> None:
                 format_func={"real": "Real hardware", "simulation": "Simulation"}.get,
                 key="new_session_mode",
             )
-            if mode == "real":
-                _render_motor_configuration()
             with st.form("create_session_form", border=False):
                 st.text_input(
                     "Session name", value="P1 water calibration", key="new_session_name"
@@ -456,114 +448,24 @@ def _change_session_status(session_id: str, status: str) -> None:
         st.rerun()
 
 
-for state_key, default in (
-    ("last_measurement", None),
-    ("balance_error", None),
-    ("trial_initial", None),
-    ("trial_final", None),
-    ("session_picker", None),
-):
-    if state_key not in st.session_state:
-        st.session_state[state_key] = default
-
-st.title("P1 syringe calibration", anchor=False, icon=":material/science:")
-
-try:
-    available_sessions = storage.list_sessions()
-except STORAGE_ERRORS as error:
-    st.error(f"Could not open calibration storage. {error}")
-    st.stop()
-_session_form(available_sessions)
-active_id = st.session_state.get("session_picker")
-active_session = next(
-    (session for session in available_sessions if session.session_id == active_id),
-    None,
-)
-st.session_state["active_session"] = active_session
-
-(
-    hardware_tab,
-    automation_tab,
-    calibration_tab,
-    records_tab,
-    analysis_tab,
-    history_tab,
-    stations_tab,
-) = st.tabs(
-    [
-        "Manual",
-        "Automated",
-        "Calibration runs",
-        "Measurements",
-        "Analysis",
-        "History",
-        "Station setup",
-    ],
-    key="calibration_tab",
-    on_change="rerun",
-)
-
-if automation_tab.open:
-    with automation_tab:
-        render_station_moves()
-    st.stop()
-if calibration_tab.open:
-    with calibration_tab:
-        render_calibration_runs()
-    st.stop()
-if stations_tab.open:
-    with stations_tab:
-        render_stations()
-    st.stop()
-
-if active_session is None:
-    if hardware_tab.open:
-        with hardware_tab:
-            _render_balance_panel(has_session=False)
-    for tab in (hardware_tab, records_tab, analysis_tab):
-        if tab.open:
-            tab.info("Create a session in the sidebar to get started.")
-    if history_tab.open:
-        with history_tab:
-            render_history(available_sessions)
-    st.stop()
-
-records = storage.load_records(active_session.session_id)
-temperature_density = water_density_g_ml(active_session.water_temperature_c)
-automated_session = storage.automation_context(active_session.session_id) is not None
-simulation = active_session.mode == "simulation"
-session_open = active_session.status == "open" and not automated_session
-accepted_count = sum(row["included"] for row in records)
-if not history_tab.open:
-    with st.sidebar:
-        if simulation:
-            st.caption("Simulated session")
-        elif not session_open:
-            st.caption("Read-only")
-        st.caption(
-            f"Syringe {active_session.syringe_id} · Water {active_session.water_temperature_c:.1f} °C"
-        )
-        if active_session.leakage_validated is False:
-            st.caption("Syringe leakage still unresolved.")
-
-if active_session.status != "archived":
-    with st.sidebar.expander("Manage session"):
-        if session_open and st.button(
-            "Mark session completed", key="complete_session", width="stretch"
-        ):
-            _change_session_status(active_session.session_id, "completed")
-        if st.button("Archive session", key="archive_session", width="stretch"):
-            _change_session_status(active_session.session_id, "archived")
-if message := st.session_state.pop("measurement_saved", None):
-    st.success(message)
-
-with hardware_tab:
+def _render_manual_trial(
+    active_session: CalibrationSession, session_open: bool
+) -> None:
+    records = storage.load_records(active_session.session_id)
+    temperature_density = water_density_g_ml(active_session.water_temperature_c)
     connected = _render_balance_panel(has_session=True)
     motor_error = st.session_state.get("motor_session_error")
     if motor_error:
         st.warning(
-            f"{motor_error} Use Refresh Configuration in New session to check again."
+            f"{motor_error} Recheck the motor configuration before recording more trials."
         )
+        if st.button("Recheck motor configuration", key="refresh_motor_configuration"):
+            try:
+                _check_session_motor(active_session)
+            except STORAGE_ERRORS as error:
+                st.error(str(error))
+            else:
+                st.rerun()
     can_measure = session_open and not motor_error
 
     with st.container():
@@ -713,7 +615,23 @@ with hardware_tab:
                     final=final,
                     notes=notes,
                 )
-                storage.append_record(active_session.session_id, record)
+                updated = storage.append_record(active_session.session_id, record)
+                if (
+                    len(
+                        {
+                            row["commanded_microsteps"]
+                            for row in updated
+                            if row["included"]
+                        }
+                    )
+                    >= 2
+                ):
+                    try:
+                        storage.save_model(active_session.session_id)
+                    except STORAGE_ERRORS as error:
+                        logger.warning(
+                            "Measurement saved. Provisional fit unavailable: %s", error
+                        )
                 st.session_state["trial_initial"] = None
                 st.session_state["trial_final"] = None
                 st.session_state["trial_error"] = None
@@ -725,243 +643,91 @@ with hardware_tab:
             except STORAGE_ERRORS as error:
                 st.error(str(error))
 
-with records_tab:
-    st.header("Measurements", anchor=False, divider="blue")
-    if records:
-        st.caption(f"{accepted_count} of {len(records)} included in analysis")
-    if records:
-        render_measurement_table(
-            records,
-            alt="Calibration measurements with masses, calculated volumes, and inclusion status",
-        )
-        if session_open:
-            with (
-                st.expander("Include or exclude a measurement"),
-                st.form("measurement_exclusion_form", border=False),
+
+def _render_manual_control(available_sessions: list[CalibrationSession]) -> None:
+    _session_form(available_sessions)
+    active_id = st.session_state.get("session_picker")
+    active_session = next(
+        (session for session in available_sessions if session.session_id == active_id),
+        None,
+    )
+    st.session_state["active_session"] = active_session
+    render_machine()
+    render_station_moves()
+    render_syringe_control()
+    with st.expander(
+        "Commissioning tests", key="manual_commissioning", on_change="rerun"
+    ) as commissioning:
+        if commissioning.open:
+            render_calibration_runs(commissioning=True)
+    with st.expander(
+        "Run recovery and commissioning records",
+        key="manual_run_records",
+        on_change="rerun",
+    ) as records:
+        if records.open:
+            render_run_records()
+    if active_session is None:
+        _render_balance_panel(has_session=False)
+        st.info("Create a session in the sidebar to save manual trials.")
+        return
+    session_open = (
+        active_session.status == "open"
+        and storage.automation_context(active_session.session_id) is None
+    )
+    if active_session.status != "archived":
+        with st.sidebar.expander("Manage session"):
+            if session_open and st.button(
+                "Mark session completed", key="complete_session", width="stretch"
             ):
-                record_ids = [str(record["measurement_id"]) for record in records]
-                selected_measurement = st.selectbox(
-                    "Measurement to update",
-                    options=record_ids,
-                    format_func=lambda record_id: next(
-                        f"{measurement_point_label(record)} · repetition "
-                        f"{record['repetition']} · {record_id[:8]}"
-                        for record in records
-                        if record["measurement_id"] == record_id
-                    ),
-                )
-                exclude_measurement = st.checkbox(
-                    "Exclude this measurement from analysis"
-                )
-                exclusion_reason = st.text_input("Reason for exclusion")
-                if st.form_submit_button(
-                    "Save change",
-                ):
-                    try:
-                        records = storage.set_record_inclusion(
-                            active_session.session_id,
-                            selected_measurement,
-                            included=not exclude_measurement,
-                            reason=exclusion_reason,
-                        )
-                        st.success("Measurement updated.")
-                        st.rerun()
-                    except STORAGE_ERRORS as error:
-                        st.error(str(error))
-    else:
-        st.info(
-            "Record a measurement on the Manual tab."
-            if session_open
-            else "This session has no saved measurements."
-        )
+                _change_session_status(active_session.session_id, "completed")
+            if st.button("Archive session", key="archive_session", width="stretch"):
+                _change_session_status(active_session.session_id, "archived")
+    if message := st.session_state.pop("measurement_saved", None):
+        st.success(message)
+    _render_manual_trial(active_session, session_open)
 
-with analysis_tab:
-    st.header("Analysis", anchor=False, divider="blue")
 
-    if records:
-        with st.expander("Download measurements"):
-            download_csvs(active_session.session_id, records, prefix="analysis")
+for state_key, default in (
+    ("last_measurement", None),
+    ("balance_error", None),
+    ("trial_initial", None),
+    ("trial_final", None),
+    ("session_picker", None),
+):
+    if state_key not in st.session_state:
+        st.session_state[state_key] = default
 
-    if not records:
-        st.info("A curve needs measurements at two or more movement settings.")
-    else:
-        try:
-            stats = descriptive_statistics(records)
-            statistic_cols = st.columns(3, border=True)
-            statistic_cols[0].metric(
-                "Measurements used",
-                f"{stats.valid_measurements} / {stats.valid_measurements + stats.excluded_measurements}",
-                help=f"{stats.excluded_measurements} excluded",
-            )
-            statistic_cols[1].metric(
-                "Mean mass",
-                f"{stats.mean_mass_mg:.1f} mg",
-                help=(
-                    f"SD {stats.standard_deviation_mass_mg:.1f} mg; "
-                    f"CV {stats.coefficient_of_variation_mass_percent:.2f}%"
-                    if stats.coefficient_of_variation_mass_percent is not None
-                    else "Mass coefficient of variation is undefined."
-                ),
-            )
-            statistic_cols[2].metric(
-                "Mean volume",
-                f"{stats.mean_volume_ml:.4f} mL",
-                help=(
-                    f"SD {stats.standard_deviation_volume_ml:.4f} mL; "
-                    f"CV {stats.coefficient_of_variation_volume_percent:.2f}%"
-                    if stats.coefficient_of_variation_volume_percent is not None
-                    else "Volume coefficient of variation is undefined."
-                ),
-            )
-            model: CalibrationModel | None = None
-            try:
-                model = fit_volume_model(records)
-            except ValueError as error:
-                st.info(str(error))
+st.title("P1 syringe calibration", anchor=False, icon=":material/science:")
 
-            if model is not None:
-                if model.simulated:
-                    st.warning(
-                        "Simulation-only fit. Do not treat this as an experimental "
-                        "calibration or use it to command the syringe."
-                    )
-                with st.expander("Fit details"):
-                    st.write(
-                        f"Volume (mL) = {model.slope:.10g} × microsteps "
-                        f"{model.intercept:+.4f}"
-                    )
-                    st.caption(f"R² {model.r_squared:.6f} · RMSE {model.rmse:.4f} mL")
-                    st.caption(
-                        f"Measured range {format_steps(model.minimum_microsteps)}–"
-                        f"{format_steps(model.maximum_microsteps)} microsteps. Provisional fit."
-                    )
-                graph_col1, graph_col2 = st.columns(2)
-                volume_plot = calibration_figure(records, model, "volume")
-                mass_plot = calibration_figure(records, model, "mass")
-                graph_col1.plotly_chart(
-                    volume_plot,
-                    alt="Individual and mean calculated water volumes across commanded syringe movements",
-                    key="volume_calibration_plot",
-                )
-                graph_col2.plotly_chart(
-                    mass_plot,
-                    alt="Individual and mean dispensed water masses across commanded syringe movements",
-                    key="mass_calibration_plot",
-                )
-                residual_plot = residuals_figure(records, model)
-                repeatability_plot = repeatability_figure(records)
-                with st.expander("Residuals and repeatability"):
-                    residual_col, repeatability_col = st.columns(2)
-                    residual_col.plotly_chart(
-                        residual_plot,
-                        alt="Volume residuals show the difference between measured and fitted calibration values",
-                        key="residuals_plot",
-                    )
-                    repeatability_col.plotly_chart(
-                        repeatability_plot,
-                        alt="Replicate calculated volumes at each movement show calibration repeatability",
-                        key="repeatability_plot",
-                    )
+try:
+    available_sessions = storage.list_sessions()
+except STORAGE_ERRORS as error:
+    st.error(f"Could not open calibration storage. {error}")
+    st.stop()
 
-                if not model.simulated:
-                    with st.expander("Predict movement from volume"):
-                        desired_volume = st.number_input(
-                            "Desired water volume (mL)",
-                            min_value=0.000001,
-                            value=max(model.minimum_volume_ml, 0.000001),
-                            step=0.01,
-                            format="%.4f",
-                            key="desired_volume_ml",
-                        )
-                        try:
-                            predicted_microsteps = predict_microsteps(
-                                model, desired_volume
-                            )
-                            nominal_movement = movement_equivalents(
-                                predicted_microsteps,
-                                "microsteps",
-                                full_steps_per_rotation=active_session.full_steps_per_rotation,
-                                microsteps=active_session.microsteps,
-                                rotation_distance_mm=active_session.rotation_distance_mm,
-                            )
-                            st.metric(
-                                "Predicted movement",
-                                f"{format_steps(predicted_microsteps)} microsteps",
-                            )
-                            st.caption(
-                                f"Equivalent to {format_steps(nominal_movement.full_steps)} "
-                                f"full steps, {nominal_movement.revolutions:.6f} "
-                                f"motor revolutions, or "
-                                f"{nominal_movement.nominal_displacement_mm:.3f} mm. "
-                                "Prediction only; no movement is sent."
-                            )
-                        except ValueError as error:
-                            st.error(str(error))
-
-                    source_ids = [
-                        record["measurement_id"]
-                        for record in records
-                        if record["included"]
-                    ]
-                    if st.button(
-                        "Save provisional model",
-                        key="save_model",
-                        disabled=active_session.status == "archived",
-                    ):
-                        try:
-                            storage.save_model(active_session.session_id, source_ids)
-                            st.success(
-                                "Model version saved. Open History to review or export it."
-                            )
-                        except STORAGE_ERRORS as error:
-                            st.error(f"Could not save the calibration model. {error}")
-                    draft = model_to_dict(model)
-                    draft.update(
-                        hardware_configuration=storage.hardware_configuration(
-                            active_session
-                        ),
-                        automation=storage.automation_context(
-                            active_session.session_id
-                        ),
-                        leakage_validated=active_session.leakage_validated,
-                        source_measurement_ids=source_ids,
-                        approval_status="unapproved",
-                    )
-                    with st.expander("Download model and plots"):
-                        download_json(
-                            "Model JSON",
-                            draft,
-                            f"{active_session.session_id}_provisional_model.json",
-                            "download_draft",
-                        )
-                        html_cols = st.columns(4)
-                        html_cols[0].download_button(
-                            "Volume curve",
-                            data=volume_plot.to_html,
-                            file_name=f"{active_session.session_id}_volume_calibration.html",
-                            mime="text/html",
-                        )
-                        html_cols[1].download_button(
-                            "Mass curve",
-                            data=mass_plot.to_html,
-                            file_name=f"{active_session.session_id}_mass_calibration.html",
-                            mime="text/html",
-                        )
-                        html_cols[2].download_button(
-                            "Residuals",
-                            data=residual_plot.to_html,
-                            file_name=f"{active_session.session_id}_residuals.html",
-                            mime="text/html",
-                        )
-                        html_cols[3].download_button(
-                            "Repeatability",
-                            data=repeatability_plot.to_html,
-                            file_name=f"{active_session.session_id}_repeatability.html",
-                            mime="text/html",
-                        )
-        except (KeyError, TypeError, ValueError) as error:
-            st.error(f"Could not analyze this session: {error}")
-
-with history_tab:
-    if history_tab.open:
+calibration_tab, manual_tab, results_tab, settings_tab = st.tabs(
+    ["Calibration", "Manual Control", "Results & History", "Settings"],
+    key="calibration_tab",
+    on_change="rerun",
+)
+if calibration_tab.open:
+    with calibration_tab:
+        render_calibration_runs()
+elif manual_tab.open:
+    with manual_tab:
+        _render_manual_control(available_sessions)
+elif results_tab.open:
+    with results_tab:
         render_history(available_sessions)
+elif settings_tab.open:
+    with settings_tab:
+        st.session_state["active_session"] = None
+        render_stations()
+        with st.expander("KERN balance connection"):
+            st.caption(
+                f"Serial port {BALANCE.port} · {BALANCE.baudrate} baud · {BALANCE.timeout_s:g} s timeout"
+            )
+            _render_balance_panel(has_session=False, readings=False)
+        with st.expander("Motor configuration and diagnostics"):
+            _render_motor_configuration()

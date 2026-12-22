@@ -167,6 +167,7 @@ class SyringePosition:
     eventtime: float
     reported: bool
     home_object: str
+    aspirated: bool = False
 
     def matches_observation(
         self,
@@ -212,7 +213,11 @@ def syringe_tracking_active(connection: Connection) -> bool:
 
 
 def record_syringe_position(
-    connection: Connection, status: MachineStatus, commanded: float
+    connection: Connection,
+    status: MachineStatus,
+    commanded: float,
+    *,
+    aspirated: bool = False,
 ) -> None:
     verify_syringe_position(status, commanded)
     if status.syringe_enabled is True and status.syringe_home_state == (
@@ -227,11 +232,12 @@ def record_syringe_position(
                 status.eventtime,
                 status.syringe_position is not None,
                 status.syringe_home_object,
+                aspirated,
             )
 
 
 def known_syringe_position(
-    connection: Connection, status: MachineStatus
+    connection: Connection, status: MachineStatus, *, aspirated_only: bool = False
 ) -> float | None:
     key = connection.url.rstrip("/")
     with _syringe_position_lock:
@@ -255,7 +261,7 @@ def known_syringe_position(
         ):
             _syringe_positions.pop(key, None)
             return None
-        return tracked.commanded
+        return tracked.commanded if not aspirated_only or tracked.aspirated else None
 
 
 def _xyz(values) -> XYZ:
@@ -422,11 +428,11 @@ class Moonraker:
         except MoonrakerError as error:
             if isinstance(error.__cause__, httpx.TimeoutException):
                 raise MoonrakerError(
-                    "Moonraker timed out. Check the printer connection or increase Request timeout in Station setup."
+                    "Moonraker timed out. Check the printer connection or increase Request timeout in Settings."
                 ) from error.__cause__
             if isinstance(error.__cause__, httpx.TransportError):
                 raise MoonrakerError(
-                    "Moonraker is unreachable. Check the printer and the URL in Station setup."
+                    "Moonraker is unreachable. Check the printer and the URL in Settings."
                 ) from error.__cause__
             raise
         try:
@@ -875,7 +881,13 @@ class Moonraker:
             if aspiration
             else config.dispensing_acceleration
         )
-        self._command_syringe(target, speed, accel)
+        duration = (
+            config.syringe_reference - config.syringe_minimum
+        ) / speed + speed / accel
+        if not isfinite(duration):
+            raise ValueError("The configured stroke has an invalid move duration.")
+        timeout = httpx.Timeout(self.timeout_s, read=self.timeout_s + duration)
+        self._command_syringe(target, speed, accel, timeout=timeout)
 
 
 def verify_xyz_configuration(
@@ -1000,22 +1012,6 @@ def verify_syringe_preparation(
             "The current syringe position falls outside the validated loaded limits."
         )
     return position
-
-
-def verify_loaded_homing_reference(config: Stations) -> None:
-    if config.controller_reference != SYRINGE_HOME_POSITION:
-        raise MoonrakerError(
-            "The P1 macro finishes at controller position 1.0. "
-            "Automatic homing requires an independently validated dispensing reference at that position."
-        )
-    controller_minimum = (
-        config.controller_reference + config.syringe_minimum - config.syringe_reference
-    )
-    if not controller_minimum >= P1_MOTOR_CONFIGURATION.displacement_per_microstep:
-        raise MoonrakerError(
-            "The validated syringe envelope must stay above switch position 0. "
-            "Revalidate physical clearance before using automatic homing."
-        )
 
 
 def verify_syringe_position(status: MachineStatus, expected: float) -> None:

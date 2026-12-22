@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -9,9 +10,10 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from src import automation_storage, machine_control, storage, xyz_route
-from src.automation import LiveMotion, Request, Worker
+from src.automation import LiveMotion, Request, Worker, manual_syringe_stroke
 from src.automation_storage import StationVersion
 from src.automation_ui import _status
+from src.balance import MassMeasurement
 from src.calibration import create_session
 from src.hardware_access import HardwareLease
 from src.machine_control import HomingApproval, HomingWorker, homing_interlock
@@ -24,6 +26,7 @@ from src.moonraker import (
     MoonrakerError,
     UncertainMotion,
     known_syringe_position,
+    record_syringe_position,
     verify_configuration,
     verify_homing_start,
 )
@@ -228,10 +231,11 @@ def test_xyz_route_runs_directly_from_saved_coordinates(
             printer["gcode_move"]["gcode_position"] = position
         return response
 
-    def mock_client(connection, api_key):
+    def mock_client(connection, api_key=""):
         return Moonraker(connection, api_key, transport=httpx.MockTransport(transport))
 
     monkeypatch.setattr(xyz_route, "Moonraker", mock_client)
+    monkeypatch.setattr("src.machine_control_ui.Moonraker", mock_client)
     revision = automation_storage.save_stations(draft, CONNECTION, None)
     if from_home:
         with mock_client(CONNECTION, "") as client:
@@ -262,7 +266,7 @@ def test_xyz_route_runs_directly_from_saved_coordinates(
             app = AppTest.from_file(
                 str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
             )
-            app.session_state["calibration_tab"] = "Automated"
+            app.session_state["calibration_tab"] = "Manual Control"
             app.run()
             assert not app.exception
             assert not any(
@@ -303,7 +307,7 @@ def test_xyz_route_runs_directly_from_saved_coordinates(
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
         )
-        app.session_state["calibration_tab"] = "Automated"
+        app.session_state["calibration_tab"] = "Manual Control"
         app.run()
         assert not app.exception
         app.button(key="xyz_clear_fault").click().run()
@@ -311,7 +315,10 @@ def test_xyz_route_runs_directly_from_saved_coordinates(
         assert not any(
             button.key in ("xyz_preview", "xyz_start") for button in app.button
         )
-        assert len(server.requests) == request_count
+        assert all(
+            request.url.path == "/printer/objects/query"
+            for request in server.requests[request_count:]
+        )
         assert outstanding_xyz_route() is None
         assert automation_storage.current_stations().xyz_firmware_key is None
         assert not app.button(key="xyz_weigh").disabled
@@ -433,10 +440,11 @@ def test_direct_station_visit_uses_live_gantry_limits(
 
     control = RouteWorker()
     monkeypatch.setattr(xyz_route, "Moonraker", mock_client)
+    monkeypatch.setattr("src.machine_control_ui.Moonraker", mock_client)
     if case == "parked":
         monkeypatch.setattr("src.automation_ui.route_worker", control)
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
-        app.session_state["calibration_tab"] = "Automated"
+        app.session_state["calibration_tab"] = "Manual Control"
         app.run()
         app.button(key="xyz_collect").click().run()
         assert not app.exception
@@ -507,6 +515,238 @@ def configure_syringe_home(printer):
     printer["configfile"]["config"][STEPPER] = {"endstop_pin": "test_pin"}
     printer["configfile"]["config"][P1_HOME_OBJECT] = {}
     printer[P1_HOME_OBJECT] = {"homed": 0, "position": -1.0}
+
+
+def set_printer_xyz(printer, xyz):
+    position = [*xyz, 0]
+    printer["toolhead"]["position"] = position
+    printer["motion_report"]["live_position"] = position
+    printer["gcode_move"]["gcode_position"] = position
+
+
+@pytest.fixture
+def prepared_printer(printer, tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
+    configure_syringe_home(printer)
+    printer[P1_HOME_OBJECT] = {"homed": 1, "position": 1.0}
+    printer[STEPPER]["position"] = 48.0
+    config = replace(
+        FIXTURE,
+        syringe_reference=48.0,
+        controller_reference=48.0,
+        syringe_minimum=44.0,
+        syringe_maximum=48.0,
+        aspiration_speed=1.0,
+        aspiration_acceleration=1.0,
+        dispensing_speed=1.5,
+        dispensing_acceleration=2.0,
+    )
+    server = MockPrinter(printer)
+    events = []
+    faults = set()
+
+    def transport(request):
+        response = server(request)
+        if request.url.path == "/printer/gcode/script":
+            script = server.scripts[-1].splitlines()[0]
+            if script.startswith("MANUAL_STEPPER"):
+                target = float(script.split("MOVE=")[1].split()[0])
+                events.append(
+                    ("stroke", target, tuple(printer["toolhead"]["position"][:3]))
+                )
+                if "stroke" in faults:
+                    raise httpx.ReadTimeout("uncertain stroke", request=request)
+                printer[STEPPER]["position"] = target
+            else:
+                assert script.startswith("G1 ")
+                coordinates = {part[0]: float(part[1:]) for part in script.split()[1:]}
+                xyz = tuple(
+                    coordinates.get(axis, current)
+                    for axis, current in zip(
+                        "XYZ", printer["toolhead"]["position"][:3], strict=True
+                    )
+                )
+                set_printer_xyz(printer, xyz)
+                events.append(("xyz", xyz))
+        return response
+
+    def client(connection, api_key=""):
+        return Moonraker(connection, api_key, transport=httpx.MockTransport(transport))
+
+    monkeypatch.setattr("src.automation.Moonraker", client)
+    monkeypatch.setattr("src.machine_control_ui.Moonraker", client)
+    with client(CONNECTION) as moonraker:
+        status = moonraker.status()
+        record_syringe_position(CONNECTION, status, 48.0)
+    automation_storage.save_stations(
+        config,
+        CONNECTION,
+        None,
+        firmware_key=status.firmware_key,
+        validated_by="Test operator",
+        loaded_syringe_validated=True,
+    )
+    return config, automation_storage.current_stations(), server, client, events, faults
+
+
+def test_manual_syringe_controls_use_tracked_station_strokes(printer, prepared_printer):
+    config, version, server, _, events, _ = prepared_printer
+    set_printer_xyz(printer, config.balance.work)
+    with pytest.raises(MoonrakerError, match="collection point"):
+        manual_syringe_stroke(version, 1, aspiration=True)
+    with pytest.raises(MoonrakerError, match="verified aspiration"):
+        manual_syringe_stroke(version, 1, aspiration=False)
+    assert not server.scripts
+
+    set_printer_xyz(printer, config.source.work)
+    with pytest.raises(ValueError, match="exceeds validated"):
+        manual_syringe_stroke(version, 5, aspiration=True)
+    with HardwareLease(automation=True), pytest.raises(ConnectionError, match="in use"):
+        manual_syringe_stroke(version, 1, aspiration=True)
+
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
+    app.button(key="station_check").click().run()
+    assert not app.exception
+    assert {metric.label: metric.value for metric in app.metric}[
+        "Calculated microsteps"
+    ] == "3,200"
+    app.button(key="manual_aspirate").click().run()
+    assert not app.exception
+    assert app.button(key="manual_aspirate").disabled
+    assert {metric.label: metric.value for metric in app.metric}[
+        "Commanded syringe position"
+    ] == "47 mm"
+    with pytest.raises(MoonrakerError, match="weighing point"):
+        manual_syringe_stroke(version, 1, aspiration=False)
+
+    set_printer_xyz(printer, config.balance.work)
+    app.number_input(key="manual_syringe_mm").set_value(2.0).run()
+    app.button(key="manual_dispense").click().run()
+    assert not app.exception
+    assert app.button(key="manual_dispense").disabled
+    assert events == [
+        ("stroke", 47.0, config.source.work),
+        ("stroke", 48.0, config.balance.work),
+    ]
+    assert "SPEED=1.000000000 ACCEL=1.000000000" in server.scripts[0]
+    assert "SPEED=1.500000000 ACCEL=2.000000000" in server.scripts[1]
+
+
+def test_uncertain_manual_stroke_requires_recovery(printer, prepared_printer):
+    config, version, server, client, _, faults = prepared_printer
+    set_printer_xyz(printer, config.source.work)
+    faults.add("stroke")
+    with pytest.raises(UncertainMotion):
+        manual_syringe_stroke(version, 1, aspiration=True)
+    with client(CONNECTION) as moonraker:
+        assert known_syringe_position(CONNECTION, moonraker.status()) is None
+    assert homing_interlock()[1]["status"] == "fault"
+    with pytest.raises(ValueError, match="Recover"):
+        manual_syringe_stroke(version, 1, aspiration=True)
+    assert len(server.scripts) == 1
+
+
+@pytest.mark.parametrize(
+    "mode", ["single", "repeated", "balance_error", "motion_error"]
+)
+def test_live_calibration_cycle_uses_station_interlocks_and_stable_mass(
+    printer, prepared_printer, monkeypatch, mode
+):
+    config, version, server, client, events, faults = prepared_printer
+    set_printer_xyz(printer, config.balance.work)
+    for kind in ("water_move", "balance_move", "dry_syringe", "wet_trial"):
+        evidence = create_session(
+            name=kind, operator="Test operator", leakage_validated=True
+        )
+        run_id = automation_storage.create_run(evidence, kind, version, {}, 6400)
+        if kind in ("water_move", "balance_move"):
+            automation_storage.mark_station_reached(run_id)
+        automation_storage.finish_run(run_id, "completed")
+        automation_storage.confirm_commissioning(run_id, "Test operator")
+
+    class MockBalance:
+        reads = 0
+
+        def __init__(self, **options):
+            pass
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            events.append(("disconnect",))
+
+        def read_stable_mass(self, **options):
+            self.reads += 1
+            events.append(("weigh", tuple(printer["toolhead"]["position"][:3])))
+            if mode == "balance_error" and self.reads == 2:
+                raise TimeoutError("balance did not stabilize")
+            dispensed = [event for event in events if event[:2] == ("stroke", 48.0)]
+            mass = 20 + len(dispensed) * 0.1
+            timestamp = datetime(2026, 12, 14, tzinfo=UTC) + timedelta(
+                seconds=self.reads
+            )
+            return MassMeasurement(mass, timestamp, True, False, (mass,) * 5)
+
+    if mode == "motion_error":
+        faults.add("stroke")
+    monkeypatch.setattr("src.automation.KernBalance", MockBalance)
+    repeated = mode != "single"
+    session = create_session(
+        name=mode,
+        operator="Test operator",
+        leakage_validated=True,
+        repetitions_per_point=2 if repeated else 1,
+    )
+    request = Request(
+        session,
+        "repeated" if repeated else "wet_trial",
+        (3200, 6400) if repeated else (3200,),
+        10.0,
+        version=version,
+        authorized=True,
+        reference_verified=True,
+        fixture_verified=True,
+        expected_start=config.balance.work,
+    )
+    run = Worker().start(request)
+    run.thread.join(10)
+    assert not run.thread.is_alive()
+    records = storage.load_records(session.session_id)
+    strokes = [event for event in events if event[0] == "stroke"]
+    assert events[0] == ("weigh", config.balance.work)
+    assert events[-1] == ("disconnect",)
+    assert all("HOME_SYRINGE" not in script for script in server.scripts)
+    if mode.endswith("error"):
+        assert run.snapshot()["state"] == "FAULT"
+        assert not records
+        assert len(strokes) == (1 if mode == "motion_error" else 2)
+        with client(CONNECTION) as moonraker:
+            assert known_syringe_position(CONNECTION, moonraker.status()) is None
+    else:
+        assert run.snapshot()["state"] == "COMPLETED"
+        points = [47.0, 47.0, 46.0, 46.0] if repeated else [47.0]
+        assert strokes == [
+            event
+            for point in points
+            for event in (
+                ("stroke", point, config.source.work),
+                ("stroke", 48.0, config.balance.work),
+            )
+        ]
+        assert len(records) == len(points)
+        assert all(
+            record["net_water_mass_mg"] == pytest.approx(100) for record in records
+        )
+        assert events[-2] == ("weigh", (*config.balance.work[:2], config.travel_z))
+        models = storage.list_models(session.session_id)
+        assert [model["validation_status"] for model in models] == (
+            ["pending"] if repeated else []
+        )
+        with client(CONNECTION) as moonraker:
+            assert known_syringe_position(CONNECTION, moonraker.status()) == 48.0
 
 
 @pytest.mark.parametrize(
@@ -597,28 +837,27 @@ def test_p1_syringe_homing_checks_released_switch_and_macro_state(
 @pytest.mark.parametrize(
     ("case", "expected_scripts"),
     [
-        ("ok", 3),
-        ("unconfirmed_home", 1),
+        ("ok", 2),
+        ("unprepared", 0),
         ("oversize_stroke", 0),
         ("legacy_revision", 0),
         ("reference_unverified", 0),
-        ("loaded_path_unverified", 0),
-        ("different_dispensing_reference", 0),
-        ("switch_in_stroke", 0),
-        ("independent_reference", 2),
+        ("independent_reference", 0),
     ],
 )
-def test_dry_syringe_run_strokes_only_after_verified_home(
+def test_dry_syringe_run_never_homes_during_calibration(
     printer, tmp_path, monkeypatch, case, expected_scripts
 ):
     monkeypatch.setattr(storage, "DATA_DIRECTORY", tmp_path)
     configure_syringe_home(printer)
+    config = replace(
+        FIXTURE,
+        controller_reference=2.0,
+        syringe_reference=2.0,
+        syringe_minimum=1.0,
+        syringe_maximum=2.0,
+    )
     printer[STEPPER]["position"] = 2.0
-    config = P1_HOME_FIXTURE
-    if case in ("different_dispensing_reference", "independent_reference"):
-        config = replace(config, controller_reference=2.0)
-    if case == "switch_in_stroke":
-        config = replace(config, syringe_minimum=-1.0)
     server = MockPrinter(printer)
 
     def transport(request):
@@ -628,9 +867,8 @@ def test_dry_syringe_run_strokes_only_after_verified_home(
         if request.url.path == "/printer/gcode/script":
             script = server.scripts[-1]
             if script.startswith("HOME_SYRINGE"):
-                if case != "unconfirmed_home":
-                    printer[P1_HOME_OBJECT] = {"homed": 1, "position": 1.0}
-                    printer[STEPPER]["position"] = 1.0
+                printer[P1_HOME_OBJECT] = {"homed": 1, "position": 1.0}
+                printer[STEPPER]["position"] = 1.0
             else:
                 printer[STEPPER]["position"] = float(
                     script.split("MOVE=")[1].split()[0]
@@ -642,7 +880,13 @@ def test_dry_syringe_run_strokes_only_after_verified_home(
 
     monkeypatch.setattr("src.automation.Moonraker", mock_client)
     with mock_client(CONNECTION) as client:
-        firmware = client.machine_status().firmware_key
+        status = client.machine_status()
+        firmware = status.firmware_key
+        if case in ("ok", "unprepared"):
+            homed = client.home_syringe(status)
+            if case == "ok":
+                client.prepare_syringe(homed, config)
+            server.scripts.clear()
     automation_storage.save_stations(
         config,
         CONNECTION,
@@ -650,6 +894,7 @@ def test_dry_syringe_run_strokes_only_after_verified_home(
         firmware_key=firmware,
         validated_by="Operator",
         loaded_syringe_validated=case != "legacy_revision",
+        syringe_preparation_validated=case in ("ok", "unprepared"),
     )
     request = Request(
         create_session(
@@ -660,26 +905,18 @@ def test_dry_syringe_run_strokes_only_after_verified_home(
             repetitions_per_point=1,
         ),
         "dry_syringe",
-        (3200 if case == "oversize_stroke" else 1600,),
+        (6400 if case == "oversize_stroke" else 1600,),
         0,
         version=automation_storage.current_stations(),
         authorized=True,
         reference_verified=case != "reference_unverified",
         fixture_verified=True,
         expected_start=(10, 10, 40),
-        home_syringe=case != "independent_reference",
-        loaded_home_path_verified=case != "loaded_path_unverified",
     )
     blocked = {
         "oversize_stroke": (ValueError, "exceeds validated syringe travel"),
         "legacy_revision": (ValueError, "Validate the loaded syringe stroke"),
         "reference_unverified": (ValueError, "verified reference"),
-        "loaded_path_unverified": (ValueError, "complete homing path"),
-        "different_dispensing_reference": (
-            MoonrakerError,
-            "independently validated dispensing reference",
-        ),
-        "switch_in_stroke": (MoonrakerError, "stay above switch position 0"),
     }
     if case in blocked:
         exception, match = blocked[case]
@@ -690,15 +927,11 @@ def test_dry_syringe_run_strokes_only_after_verified_home(
         run.thread.join(5)
         assert not run.thread.is_alive()
         assert run.snapshot()["state"] == (
-            "FAULT" if case == "unconfirmed_home" else "COMPLETED"
+            "FAULT" if case in ("unprepared", "independent_reference") else "COMPLETED"
         )
     assert len(server.scripts) == expected_scripts
-    if expected_scripts and request.home_syringe:
-        assert server.scripts[0] == "HOME_SYRINGE\nM400"
-    if case == "ok":
-        assert "MOVE=0.500000000" in server.scripts[1]
-        assert "MOVE=1.000000000" in server.scripts[2]
-    if case == "independent_reference":
+    assert all("HOME_SYRINGE" not in script for script in server.scripts)
+    if expected_scripts:
         assert "MOVE=1.500000000" in server.scripts[0]
         assert "MOVE=2.000000000" in server.scripts[1]
 
@@ -734,7 +967,7 @@ def test_station_syringe_homing_shows_result_and_shares_motion_lease(
     monkeypatch.setattr("src.machine_control_ui.Moonraker", mock_client)
     monkeypatch.setattr("src.machine_control_ui.homing_worker", worker)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Manual Control"
     app.run()
     button = "machine_home_syringe"
     assert not app.button(key=button).disabled
@@ -889,7 +1122,7 @@ def test_syringe_preparation_uses_absolute_reference_and_verified_tracking(
                 app = AppTest.from_file(
                     str(Path(__file__).resolve().parents[1] / "app.py")
                 )
-                app.session_state["calibration_tab"] = "Station setup"
+                app.session_state["calibration_tab"] = "Manual Control"
                 app.run()
                 app.button(key="station_check").click().run()
                 assert not app.button(key="machine_prepare_syringe").disabled
@@ -931,7 +1164,9 @@ def test_syringe_preparation_uses_absolute_reference_and_verified_tracking(
             else:
                 assert tracked == 48.0
                 assert homing_interlock()[1] is None
-                motion = LiveMotion(client, version, require_prepared=True)
+                motion = LiveMotion(
+                    client, version, require_prepared=True, dry_syringe=True
+                )
                 motion.verify(reference=True)
                 stroke = stroke_for(fixture, 1600)
                 motion.syringe(stroke, aspiration=True)
@@ -996,9 +1231,8 @@ def test_validate_syringe_preparation_while_parked_without_full_calibration(
         client.home_syringe(client.machine_status())
 
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Settings"
     app.run()
-    assert app.button(key="machine_prepare_syringe").disabled
     validate = "stations_validate_preparation"
     app.button(key=validate).click().run()
     assert any(
@@ -1024,6 +1258,8 @@ def test_validate_syringe_preparation_while_parked_without_full_calibration(
     with pytest.raises(ValueError, match="validated station revision"):
         saved.validated_stations()
     assert server.scripts == ["HOME_SYRINGE\nM400"]
+    app.session_state["calibration_tab"] = "Manual Control"
+    app.run()
     assert not app.button(key="machine_prepare_syringe").disabled
 
     app.button(key="machine_prepare_syringe").click().run()
@@ -1271,7 +1507,7 @@ def test_home_all_sends_one_g28_after_clear_path_confirmation(
     app = AppTest.from_file(
         str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
     )
-    app.session_state["calibration_tab"] = "Station setup"
+    app.session_state["calibration_tab"] = "Manual Control"
     app.run()
     if first_status is not None:
         app.button(key="station_check").click().run()

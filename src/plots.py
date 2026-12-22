@@ -14,6 +14,8 @@ def calibration_figure(
     records: list[dict[str, Any]],
     model: CalibrationModel,
     metric: CalibrationMetric,
+    *,
+    mm_per_microstep: float | None = None,
 ) -> go.Figure:
     grouped = grouped_summary(records)
     included = included_frame(records)
@@ -40,18 +42,22 @@ def calibration_figure(
     else:
         slope, intercept = model.slope, model.intercept
     line_x = np.linspace(float(x_values.min()), float(x_values.max()), 100)
+    scale = mm_per_microstep or 1.0
+    x_label = (
+        "Plunger displacement (mm)" if mm_per_microstep else "Commanded microsteps"
+    )
 
     figure = go.Figure()
     figure.add_trace(
         go.Scatter(
-            x=x_values,
+            x=x_values * scale,
             y=y_values,
             mode="markers",
             name="Individual measurements",
             marker={"size": 8, "opacity": 0.65},
             text=included["repetition"].astype(str),
             hovertemplate=(
-                "Commanded microsteps: %{x:.6~f}<br>"
+                f"{x_label}: %{{x:.6~f}}<br>"
                 f"{y_title}: %{{y:{y_format}}}<br>"
                 "Repetition: %{text}<extra></extra>"
             ),
@@ -59,14 +65,14 @@ def calibration_figure(
     )
     figure.add_trace(
         go.Scatter(
-            x=grouped["commanded_microsteps"],
+            x=grouped["commanded_microsteps"] * scale,
             y=grouped[mean_column],
             mode="markers",
             name="Mean ± SD",
             marker={"size": 12, "symbol": "diamond"},
             customdata=grouped[deviation_column],
             hovertemplate=(
-                "Commanded microsteps: %{x:.6~f}<br>"
+                f"{x_label}: %{{x:.6~f}}<br>"
                 f"Mean: %{{y:{y_format}}}<br>SD: %{{customdata:{y_format}}}<extra></extra>"
             ),
             error_y={
@@ -78,19 +84,19 @@ def calibration_figure(
     )
     figure.add_trace(
         go.Scatter(
-            x=line_x,
+            x=line_x * scale,
             y=slope * line_x + intercept,
             mode="lines",
             name="Linear fit",
             line={"dash": "dash"},
             hovertemplate=(
-                "Commanded microsteps: %{x:.6~f}<br>"
+                f"{x_label}: %{{x:.6~f}}<br>"
                 f"Fitted {y_title.lower()}: %{{y:{y_format}}}<extra></extra>"
             ),
         )
     )
     figure.update_layout(
-        xaxis_title="Commanded motor microsteps (nominal)",
+        xaxis_title=x_label,
         yaxis_title=y_title,
         hovermode="closest",
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},

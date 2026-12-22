@@ -76,6 +76,8 @@ def render_machine_control(
     station_version: int | None,
     partial_clearance_z: float | None,
     station: StationVersion | None = None,
+    *,
+    calibration_only: bool = False,
 ) -> None:
     st.subheader("Machine", anchor=False)
     status_line = st.empty()
@@ -187,9 +189,11 @@ def render_machine_control(
     )
     with controls:
         for axes, label in HOME_LABELS.items():
+            if calibration_only and axes in {"X", "Y", "Z"}:
+                continue
             reason = homing_block or reasons.get(axes)
             if st.button(
-                label,
+                "Home XYZ" if calibration_only and axes == "XYZ" else label,
                 key=f"machine_home_{axes.lower()}",
                 disabled=reason is not None,
                 help=reason,
@@ -204,7 +208,9 @@ def render_machine_control(
                 st.rerun()
         if (
             st.button(
-                "Move to Dispensing Reference",
+                "Prepare Syringe"
+                if calibration_only
+                else "Move to Dispensing Reference",
                 key="machine_prepare_syringe",
                 disabled=preparation_reason is not None,
                 help=preparation_reason,

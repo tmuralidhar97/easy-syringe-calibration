@@ -95,6 +95,13 @@ class SyringeStroke:
     dispense_target: float
 
 
+def steps_for_displacement(displacement: float, motor: MotorConfiguration) -> int:
+    steps = displacement / motor.displacement_per_microstep
+    if not isfinite(steps) or round(steps) <= 0:
+        raise ValueError("Enter a displacement of at least one commanded microstep.")
+    return round(steps)
+
+
 def stroke_for(
     config: Stations,
     microsteps: int,

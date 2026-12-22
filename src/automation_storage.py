@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from src.calibration import CalibrationRecord, CalibrationSession
 from src.moonraker import Connection, verify_preparation_limits
-from src.stations import XYZ, StationDraft, Stations, XYZRoute
+from src.stations import XYZ, StationDraft, Stations
 from src.storage import (
     _database,
     _insert,
@@ -57,13 +57,6 @@ class StationVersion:
         ):
             raise ValueError("Live motion requires a validated station revision.")
         return self.stations
-
-    def validated_xyz(self) -> tuple[XYZRoute, str]:
-        if self.xyz_firmware_key and self.xyz_validated_by:
-            return self.draft.for_xyz(), self.xyz_firmware_key
-        if self.firmware_key and self.validated_by:
-            return self.draft.for_xyz(), self.firmware_key
-        raise ValueError("Validate the XYZ route in Station setup first.")
 
 
 def _station_version(row) -> StationVersion | None:
@@ -264,7 +257,7 @@ def create_run(
                 and not station_version.loaded_syringe_validated
             ):
                 raise ValueError(
-                    "Validate the loaded syringe stroke and dispensing reference in Station setup."
+                    "Validate the loaded syringe stroke and dispensing reference in Settings."
                 )
             if kind in ("wet_trial", "repeated"):
                 evidence = {
